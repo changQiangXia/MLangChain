@@ -74,7 +74,7 @@ async def test_batch_runner_filters_dedups_and_resumes_from_checkpoint(tmp_path:
         dedup_threshold=0.75,
         best_of_n=1,
         max_iterations=1,
-        enable_evolution=False,
+        use_checklist=False,
     )
     accepted1, summary1 = await runner1.run(tasks, tmp_path, formats=("messages", "alpaca"))
 
@@ -102,7 +102,7 @@ async def test_batch_runner_filters_dedups_and_resumes_from_checkpoint(tmp_path:
         dedup_threshold=0.75,
         best_of_n=1,
         max_iterations=1,
-        enable_evolution=False,
+        use_checklist=False,
     )
     tasks_v2 = tasks + ["解释 AdamW 相比 Adam 的权重衰减改进"]
     accepted2, summary2 = await runner2.run(tasks_v2, tmp_path, formats=("messages",), resume=True)

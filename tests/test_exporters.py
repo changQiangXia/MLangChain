@@ -23,8 +23,7 @@ def test_export_bundle_writes_messages_sharegpt_alpaca_dpo_and_think(tmp_path: P
     )
     rec = SynthesisRecord(
         task_id="abc123",
-        original_task="为什么除以 sqrt(d_k)",
-        evolved_task=ex.instruction,
+        task="为什么除以 sqrt(d_k)",
         task_type=TaskType.REASONING,
         success=True,
         score=9.2,
