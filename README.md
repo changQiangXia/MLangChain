@@ -1,68 +1,71 @@
-# MLangChain v3.1 — Lean DeepSeek-Native SFT & DPO Data Engine
+# MLangChain v3.1 — 面向 DeepSeek 的指令与偏好数据合成工具
 
-一个精简、严谨、原生面向 **DeepSeek** 的多智能体大模型后训练数据合成引擎（核心代码约 3,000 行、13 个高内聚模块）。单条 4 节点闭环流水线即可同步产出经过校验的 **SFT 指令数据**（OpenAI `messages` / ShareGPT / Alpaca，以及 `deepseek-reasoner` 的纯净 `<think>` 推理蒸馏格式）与 **DPO / ORPO 偏好对**（`chosen` / `rejected`）。
+一个轻量化、原生对接 **DeepSeek** 的训练数据自动生成与校验工具（核心代码约 3,000 行、13 个模块）。跑完一次流程，可以同时产出两类后训练数据：
+- **指令微调数据（SFT）**：支持 OpenAI `messages`、ShareGPT、Alpaca 格式，用 `deepseek-reasoner` 时还能自动保留纯净的 `<think>` 推理过程；
+- **偏好对比数据（DPO / ORPO）**：自动把生成和改写过程中“好版本 vs 差版本”整理成 `chosen / rejected` 数据对。
 
-> 无需昂贵的第三方搜索 API（无 Tavily 依赖），也不堆砌冗余外围模块，把全部复杂度收敛在四个经消融验证的核心机制上：**黑盒执行驱动代码校验、正反序位置偏置过滤、首轮冻结 Checklist 确定性计分、以及同步回滚的异步批处理底座**。
+> 不依赖昂贵的第三方联网搜索接口（已去掉 Tavily），核心做法很直接：**能跑代码的直接进沙箱跑测试，不能跑代码的用固定清单逐项核对，同时记录耗时、缓存命中率和大致花费。**
 
 ---
 
-## 系统架构
+## 整体流程
 
 ![MLangChain v3.1 精简 4 节点闭环架构](docs/assets/architecture_pipeline.png)
 
-> 整体数据流：零 LLM 成本的规则路由 `classify_task()` → `GeneratorAgent`（正交策略 Best-of-N / `reasoner` 纯净 `<think>`）→ 按任务分流（`CODE` 先走黑盒沙箱客观决胜，非 `CODE` 走正反序 `PairwiseJudge`）→ `CriticAgent`（首轮冻结 5 项原子 Checklist 确定性算分）⇄ `TrackProgress`（`best_draft` 与 `best_critique` 同步回滚 + 早停）⇄ `RefinerAgent` → `Finalize` 同步导出 **SFT** 与 **DPO**。
+> 一条任务的处理顺序：先用关键词规则判断是写代码、推理还是普通问答（不花 API 钱）→ 生成 1 份或多份候选回答 → 代码题直接进隔离沙箱跑测试挑最好的，非代码题交给成对裁判比出更好的 → 评审模块按固定清单打分并指出具体问题 → 没达标就交给改写模块定点修改后再重评；如果某轮改坏了，自动回退到之前得分最高的版本 → 最后统一导出 SFT 和 DPO 文件。
 
 ---
 
-## 核心机制
+## 核心做法
 
-1. **四层代码可验证防线与零噪声 DPO 门禁（RLVR 思路）**
-   - **严格黑盒接口存根**（[code_sandbox.py](src/core/code_sandbox.py) + [test_generator.py](src/core/test_generator.py)）：AST 仅提取公开函数/类签名，剥离实现体、私有属性及未要求的 `__len__` 等 dunder，杜绝测试用例过拟合某个候选的内部实现。
-   - **三层隔离沙箱测试**：单进程分用例运行 `functional`（核心功能）+ `edge`（边界/防原地篡改）+ `oracle`（固定随机种子暴力对拍），施加 AST 安全拦截、清除宿主机环境变量及 POSIX `RLIMIT`（CPU / 内存 / 禁止写文件）。
-   - **失败归因与按需 `0/K` `TestAuditor`**：区分真实逻辑失败（`logic_fail`）与接口不匹配（`interface_mismatch`）；仅在同签名多候选 `0/K` 全败时触发一次轻量 `TestAuditor`——判定为测试写错（`test_bug`）则隔离防误杀，判定为共同盲区（`common_bug`）则保留并交由 `Refiner` 修复。
-   - **先执行、再判胜负**：`CODE` 任务 `Best-of-N >= 2` 先跑完同套黑盒测试；仅当胜者逻辑全过且败者存在真实 `logic_fail`（或执行崩溃）时才产出客观的 `execution_verified` DPO 偏好对，平局则诚实回落给 `PairwiseJudge`。
+### 1. 代码题：先跑测试再打分，不靠模型“眼看”
+很多时候大模型自己审自己写的代码，哪怕代码有明显 Bug 也会给出高分。这里改成了四步硬校验（[code_sandbox.py](src/core/code_sandbox.py)、[test_generator.py](src/core/test_generator.py)）：
+- **只看函数接口写测试**：提取代码的公开函数名和参数签名来出题，不把某个候选的实现细节泄露给测试生成器，避免测试用例只认某一种写法。
+- **在隔离环境里跑三类测试**：自动生成基础功能、边界条件（空输入、0/负数、不修改原列表等）和随机暴力对拍三类用例，在禁用系统调用、限制 CPU/内存/写文件的独立子进程里逐条运行。
+- **区分“真写错了”和“接口没对上”**：如果只是因为测试误调了题目没要求的 `len()` 等方法，不判成代码逻辑错；如果所有候选都在同一条测试上全军覆没，再额外核查一次，判断是“测试自己写错了”（跳过该用例）还是“大家漏了同一个条件”（保留用例交给改写模块修）。
+- **用真实运行结果收集 DPO 偏好对**：多个候选跑完同一套测试后，如果某个候选全过、另一个候选明确跑挂了，直接把“全过的”当 `chosen`、“跑挂的”当 `rejected`，省掉裁判调用费；如果大家都过了，再交给成对裁判细选。
 
 ![四层代码可验证防线与零噪声 DPO 门禁](docs/assets/code_verification_shield.png)
 
-2. **首轮冻结 Checklist 确定性计分 & 正反序成对裁判**
-   - `CriticAgent` 首轮针对本题拟定 5 条原子检查项（2 核心 + 3 标准，仅判 `pass / partial / fail`），由 Python 按权重确定性算分（核心项失败硬压分 ≤7.2）；第 2 轮起**严格冻结沿用首轮同一套检查项**，杜绝多轮复评临时换尺子（Moving Goalpost）。
-   - `PairwiseJudge` 执行 **A/B 与 B/A 正反序交换检验**，自动过滤 LLM 裁判常见的位置偏置噪声，仅正反序一致且分差达标时才写入 `dpo_pairs.jsonl`。
-   - 原生支持**异构模型交叉评审**（如 `--model deepseek-chat --critic-model deepseek-reasoner`），缓解同模型自评偏置（Self-Preference）。
+### 2. 非代码题：固定清单打分 + 正反顺序复核
+- **首轮定清单、后续不换尺子**：第一轮评审针对当前题目列出 5 条具体检查项（2 条核心项 + 3 条常规项），每条只判“通过 / 部分通过 / 不通过”，总分由 Python 直接算出来（核心项不通过最高压到 7.2 分）。第 2 轮改写完重评时，**严格沿用第一轮那 5 条清单**，避免裁判前后标准不一致。
+- **交换顺序防偏心**：成对比较 A 和 B 时，会调换顺序再比一次（B 在前、A 在后），只有两次都认为同一个回答更好，才记入 DPO 数据集，过滤掉“排前面就容易赢”的偏心现象。
+- **支持不同模型交叉审查**：比如用 `deepseek-chat` 生成，用 `deepseek-reasoner` 做评审，减少同一模型自评放水的问题。
 
-3. **异步批处理、断点续传与 MinHash-LSH 去重**
-   - `asyncio.Semaphore` 限流并发 + `_ScopedLLMProxy` 精确统计每条任务的 Token、DeepSeek KV 前缀缓存命中率与预估费用（CNY）。
-   - `checkpoint.jsonl` 逐条落盘：中断重跑自动跳过已成功任务、**自动重试此前失败的任务**。
-   - 纯 Python **MinHash + LSH** 近似去重（3-gram Shingling，`num_perm=64, bands=16, rows=4`，在阈值 $s=0.80$ 下理论碰撞召回率 $99.98\%$，碰撞后再做精确 Jaccard 二次校验保证零误杀）。
+### 3. 批量运行：并发、断点续传与去重
+- **并发与费用统计**：异步限流并发执行，按任务统计 Token 数、DeepSeek 缓存命中率和预估人民币费用。
+- **断点续传**：每完成一条就立刻写入 `checkpoint.jsonl`。中途断掉后重跑，已经成功的自动跳过，之前失败的自动重试。
+- **快速去重**：批量导出前用 MinHash + LSH 过滤高度重复的样本（3 字切片、`num_perm=64, bands=16, rows=4`，相似度到 `0.80` 时理论查全率 `99.98%`，筛出候选后再算一遍精确相似度，避免误删）。
 
 ![MinHash-LSH 理论召回曲线与异步断点续传流水线](docs/assets/lsh_and_batch_engine.png)
 
 ---
 
-## 实证消融实验（官方基准 N=60，完全可复现）
+## 消融对比实验（60 道官方公开题，可复现）
 
-使用 [scripts/run_ablation.py](scripts/run_ablation.py) 从 **OpenAI `HumanEval`（164 题）** 与 **Google Research `Sanitized-MBPP`（427 题）** 按固定种子 `seed=42` 无偏分层随机抽样 **60 题（30 HumanEval + 30 Sanitized-MBPP）**，统一在 `deepseek-chat`、`max_iterations=2`、`quality_threshold=9.0` 下做三组受控消融，全部产出与 `execution_verified` DPO 偏好对均由**基准官方独立单元测试**（流水线不可见）客观验真：
+为了验证这些机制到底有没有用，我们用 [scripts/run_ablation.py](scripts/run_ablation.py) 从 **OpenAI `HumanEval`（164 题）** 和 **Google `Sanitized-MBPP`（427 题）** 中按固定随机种子 `seed=42` 随机抽了 **60 题（各 30 题）**，在统一模型（`deepseek-chat`、最多 2 轮、早停分 `9.0`）下对比了三组配置。最终正确率全部由**数据集自带的官方单元测试**检验（合成过程完全看不到这些官方测试）：
 
 ![N=60 官方基准三组消融对比](docs/assets/ablation_results.png)
 
-| 配置 | 官方 GT 通过率 (N=60) | HumanEval (n=30) | Sanitized-MBPP (n=30) | 坏代码误放行率 (Score≥8.5) | 首轮分数标准差 σ | 采集 DPO 对（客观执行验证） | 60 题总成本 (CNY) |
+| 配置 | 60 题官方测试通过率 | HumanEval (30 题) | MBPP (30 题) | 坏代码被错打高分 (≥8.5) | 首轮分数波动 σ | 收集到的 DPO 对 | 60 题总花费 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **A0: Baseline** (`N=1`, 整体打分, 无沙箱) | 48 / 60 (80.0%)\* | 26 / 30 (86.7%) | 22 / 30 (73.3%) | 2 / 8 (25.0%)\* | ±0.89 | 9 (0 exec) | ¥4.60 |
-| **A1: +Frozen Checklist** (`N=1`, 无沙箱) | 51 / 60 (85.0%) | 27 / 30 (90.0%) | 24 / 30 (80.0%) | **8 / 9 (88.9%)** | ±0.71 | 14 (0 exec) | ¥4.23 |
-| **A2: Full v3.1** (`N=3`, 执行驱动 + Checklist) | **53 / 60 (88.3%)** | **29 / 30 (96.7%)** | **24 / 30 (80.0%)** | **3 / 7 (42.9%)** | **±1.71** | **81 (15 exec, 15/15 chosen 过 GT)** | ¥13.10 |
+| **A0: 基础版**（生成 1 份，直接打 0-10 分，不跑测试） | 48 / 60 (80.0%)\* | 26 / 30 (86.7%) | 22 / 30 (73.3%) | 2 / 8 (25.0%)\* | ±0.89 | 9 条（0 条实测验证） | ¥4.60 |
+| **A1: 仅加固定清单**（生成 1 份，不跑测试） | 51 / 60 (85.0%) | 27 / 30 (90.0%) | 24 / 30 (80.0%) | **8 / 9 (88.9%)** | ±0.71 | 14 条（0 条实测验证） | ¥4.23 |
+| **A2: 完整版 v3.1**（生成 3 份，跑沙箱测试 + 固定清单） | **53 / 60 (88.3%)** | **29 / 30 (96.7%)** | **24 / 30 (80.0%)** | **3 / 7 (42.9%)** | **±1.71** | **81 条（15 条实测验证）** | ¥13.10 |
 
-> \* **同口径透明说明**：`A0` 有 4/60 题因整体打分模式 JSON 解析失败未产出，在三组均成功完成的 **56 题公共子集** 上，官方 GT 通过率分别为 **`A0: 48/56 (85.7%)`、`A1: 48/56 (85.7%)`、`A2: 50/56 (89.3%)`**（配对胜负 `A2` 胜 `A0` `4:2`、`A2` 胜 `A1` `3:1`）；`A0` 坏代码误放行率偏低是因为其整体分长期滞留在 `8.0` 附近（导致对大量本已正确的代码触发了 `36/60` 次无效 Refiner）。
+> \* **补充说明**：`A0` 有 4 题因为评审返回格式解析失败没有产出结果；如果只看三组都顺利跑完的那 **56 道题**，官方测试通过率分别是 `A0: 48/56 (85.7%)`、`A1: 48/56 (85.7%)`、`A2: 50/56 (89.3%)`。另外 `A0` 坏代码错打高分看似更少，是因为它不管好坏代码经常都只给 `8.0` 分，导致对大量原本正确的代码白跑了 `36/60` 次改写。
 
-### 关键实证发现
-1. **无沙箱的纯 LLM 评审存在严重假阳性放行**：`A1` 在无沙箱情况下，把 **`8 / 9 (88.9%)`** 未通过官方测试的坏代码打出了 `>= 8.5` 高分；加入黑盒对抗/对拍沙箱后，`A2` 将坏代码误放行率腰斩至 **`3 / 7 (42.9%)`（-46.0 pp）**，并将首轮分数区分度（`σ`）放大 **2.4 倍（`0.71 -> 1.71`）**。
-2. **HumanEval 通过率显著跃升且 JSON 零故障**：`A2` 在 `HumanEval-30` 上达到 **`29 / 30 (96.7%)`**（相对 `A1` +6.7 pp、相对 `A0` +10.0 pp），且 `A1/A2` 全程 `120/120` 零 JSON 解析失败。
-3. **高质量 DPO 产量提升 5.8× 且零反转**：`A2` 在 60 题上同步产出 **81 条 DPO 偏好对**（`15` 条 `execution_verified` + `60` 条正反序一致 `best_of_n` + `6` 条 `refinement`）。经官方独立测试逐条审计，15 条 `execution_verified` 偏好对的 **`chosen` 通过率 15/15（100%）、反转率 0/15（0%）**（其中 9 条严格呈现 `chosen=GT PASS / rejected=GT FAIL`，另 6 条在官方短测试均过的基础上捕捉了更严苛的边界缺陷）。
-4. **成本权衡透明**：`A2` 因并行采样 `N=3` 总花费约为 `A1` 的 3.1 倍（单题约 ¥0.22），换取更高的代码正确率、-46 pp 假阳性过滤和每题平均 `1.35` 条高质量偏好对。
+### 实测看出来的 4 条结论
+1. **不跑沙箱测试，大模型自己根本看不出很多代码 Bug**：`A1` 没跑测试时，9 条没通过官方测试的坏代码里有 **8 条（88.9%）** 照样拿到了 `8.5` 分以上；加上沙箱测试后，`A2` 把这个误放行比例压低了一半以上（降到 **42.9%**），好代码和坏代码的分数差距也拉开了 **2.4 倍**。
+2. **代码通过率更高且更稳**：`A2` 在 `HumanEval` 30 题里做对了 **29 题（96.7%）**；`A1` 和 `A2` 跑完 120 次零格式报错。
+3. **顺手产出的 DPO 数据量翻了近 6 倍且靠谱**：`A2` 收集到 **81 条 DPO 偏好对**，其中靠沙箱运行筛出的 **15 条**，经官方测试逐条核验，**15 条里的 `chosen` 全部通过官方测试（100%），没有任何一条把错的当成对的**（9 条是一对一错，另 6 条虽然都过了官方简短测试，但沙箱抓出了更细的边界问题）。
+4. **成本换质量**：`A2` 因为每题生成 3 份候选，总花费约是 `A1` 的 3 倍（平均每题约 ¥0.22），换来更高的代码正确率、更少的坏样本混入，以及平均每题 `1.35` 条偏好数据。
 
 ---
 
 ## 快速开始
 
-### 1. 安装（推荐 `uv`）
+### 1. 安装依赖（推荐用 `uv`）
 
 ```bash
 uv venv .venv --python 3.10
@@ -74,74 +77,74 @@ uv pip install -e ".[dev]"
 
 ```bash
 cp .env.example .env
-# 在 .env 中填入 DEEPSEEK_API_KEY
+# 在 .env 里填入 DEEPSEEK_API_KEY
 ```
 
-### 3. 运行示例
+### 3. 常用命令
 
 ```bash
-# 单条合成并导出 SFT + DPO
+# 单条生成并导出 SFT + DPO
 python main.py -t "用 Python 实现支持 O(1) get/put 的 LRU 缓存，不依赖 OrderedDict" -o data/output/demo
 
-# 使用 deepseek-reasoner 生成纯净 <think> 推理链蒸馏样本
+# 用 deepseek-reasoner 生成带纯净 <think> 思考过程的数据
 python main.py -t "证明多头注意力中点积除以 sqrt(d_k) 的方差稳定性" --model deepseek-reasoner
 
-# 异构交叉评审（deepseek-chat 生成 + deepseek-reasoner 严格 Checklist 审查）
+# 交叉评审（deepseek-chat 写，deepseek-reasoner 审）
 python main.py -t "对比 RoPE 与 ALiBi 的长上下文外推权衡" --model deepseek-chat --critic-model deepseek-reasoner
 
-# 批量异步合成（断点续传 + MinHash 去重 + SFT/DPO 同步导出）
+# 批量并发生成（支持断点续传、去重、同时导出多格式）
 python main.py -i data/input/sample_tasks.txt -o data/output/batch_v1 \
   --formats messages,sharegpt,alpaca --concurrency 4 --best-of-n 2
 
-# 复现 3 组消融实验
+# 复现 60 题消融实验
 PYTHONPATH=. python scripts/run_ablation.py
 ```
 
 ---
 
-## 离线单元测试（零 API 消耗）
+## 离线测试（不花 API 钱）
 
 ```bash
 pytest -v
 ```
 
-21 项基于 `FakeDeepSeekClient` 的确定性离线回归测试覆盖：防 `Refiner` 覆盖、冻结 Checklist 与同步回滚、正反序位置偏置过滤、AST 沙箱安全与内存/超时限制、黑盒存根防泄漏、`0/K` `TestAuditor` 区分 `test_bug`/`common_bug`、MinHash-LSH 去重及断点续传。
+内置 21 个离线单元测试，用本地模拟客户端完整测过：改写不覆盖、固定清单打分、改坏自动回退、正反顺序裁判、代码沙箱安全拦截与内存/超时限制、黑盒接口提取、全败测试核查、去重和断点续传。
 
 ---
 
-## 安全边界与设计假设
+## 使用边界说明
 
-- **沙箱边界**：`CodeSandbox` 采用 AST 静态策略拦截 + 独立临时目录 + 清除宿主机环境变量 + POSIX `RLIMIT`（CPU / 内存 / 禁止写文件 / 句柄上限），适用于单机验证受控 LLM 生成的算法代码；若部署至多租户不可信代码生产环境，建议外层叠加 Docker / gVisor 容器隔离。
-- **费用统计**：CLI 与 `summary.json` 中的费用按 `config/settings.py` 可配置单价估算，仅作预算参考，不替代账单。
-- **DPO 采集取舍**：门禁优先保证 **Precision（低脏数据率）**，宁可诚实打平也不制造低信噪比偏好对。
+- **沙箱适用范围**：内置代码沙箱通过语法树检查、清理环境变量和系统资源限制来防止常见危险操作、死循环和内存占满，适合本机验证模型生成的代码；如果对外提供多用户服务，建议外层再套 Docker 等容器隔离。
+- **费用仅供参考**：终端和 `summary.json` 显示的人民币金额按 `config/settings.py` 里的单价估算，以服务商实际账单为准。
+- **DPO 宁缺毋滥**：只有两份回答差距明确、且胜出方通过检查时才记录偏好对，尽量不往训练集里塞模糊数据。
 
 ---
 
-## 项目结构（精简 13 个核心模块）
+## 目录结构（13 个核心模块）
 
 ```text
 MLangChain/
-├── config/settings.py           # Pydantic v2 配置（DeepSeek 优先）
-├── main.py                      # 统一 CLI（单条 / 批量 / 交互式）
-├── scripts/run_ablation.py      # 独立 Ground-Truth 对拍的 3 组消融脚本
-├── docs/assets/                 # 架构图、代码验证防线、LSH 曲线与消融对比图
-├── data/input/                  # 种子任务示例
+├── config/settings.py           # 参数与模型配置
+├── main.py                      # 命令行入口（单条 / 批量 / 交互式）
+├── scripts/run_ablation.py      # 60 题官方基准消融脚本
+├── docs/assets/                 # 流程图、测试防线图、去重曲线与消融对比图
+├── data/input/                  # 示例任务列表
 ├── src/
-│   ├── schemas.py               # SFTExample / DPOPair / ChecklistItem / UsageStats
-│   ├── llm/deepseek_client.py   # DeepSeek 异步客户端（reasoner 预算自适应、双 CA TLS、缓存计费）
+│   ├── schemas.py               # 数据结构定义（SFT / DPO / 清单 / 费用统计）
+│   ├── llm/deepseek_client.py   # DeepSeek 异步接口封装（重试、JSON 修复、缓存统计）
 │   ├── core/
-│   │   ├── json_parser.py       # 无 eval() 安全 JSON 解析器
-│   │   ├── task_classifier.py   # 0-LLM 规则任务路由（CODE / REASONING / GENERAL）
-│   │   ├── code_sandbox.py      # AST 安全策略 + 黑盒存根 + 隔离多用例沙箱
-│   │   ├── test_generator.py    # 黑盒三层对抗/对拍生成器 + 按需 0/K TestAuditor
-│   │   ├── deduplicator.py      # MinHash + LSH 近似去重
-│   │   └── exporters.py         # messages / sharegpt / alpaca / DPO 导出
+│   │   ├── json_parser.py       # 安全的 JSON 提取与解析（不用 eval）
+│   │   ├── task_classifier.py   # 基于规则的任务分类（代码 / 推理 / 通用）
+│   │   ├── code_sandbox.py      # 隔离代码运行环境与公开接口提取
+│   │   ├── test_generator.py    # 黑盒测试用例生成与全败用例复核
+│   │   ├── deduplicator.py      # MinHash + LSH 快速去重
+│   │   └── exporters.py         # messages / sharegpt / alpaca / DPO 文件导出
 │   ├── agents/
-│   │   ├── generator.py         # 正交策略 Best-of-N 生成器（支持 reasoner 纯净 <think>）
-│   │   ├── pairwise_judge.py    # 正反序位置偏置校验成对裁判
-│   │   ├── critic.py            # 沙箱验证 + 首轮冻结 Checklist 确定性评审
-│   │   └── refiner.py           # 基于结构化修改指南的微创优化器
-│   ├── graph/workflow.py        # 精简 4 节点 LangGraph 闭环状态机
-│   └── pipeline/batch_runner.py # 异步限流并发 + 断点续传 + MinHash 去重引擎
-└── tests/                       # 21 项离线 pytest 回归测试套件
+│   │   ├── generator.py         # 多候选异步生成（支持 reasoner 纯净 <think>）
+│   │   ├── pairwise_judge.py    # 正反顺序成对比较裁判
+│   │   ├── critic.py            # 沙箱验证 + 固定清单打分评审
+│   │   └── refiner.py           # 按反馈定点改写
+│   ├── graph/workflow.py        # 4 节点闭环状态机（含回退与早停）
+│   └── pipeline/batch_runner.py # 批量并发、断点续传与去重汇总
+└── tests/                       # 21 个离线单元测试
 ```
