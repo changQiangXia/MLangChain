@@ -1,6 +1,6 @@
-"""MLangChain v3.0 — DeepSeek-native synthetic SFT & DPO dataset generation engine."""
+"""MLangChain v3.1 — DeepSeek-native synthetic SFT & DPO dataset generation engine."""
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
 from src.graph.workflow import SynthesisWorkflow
 from src.llm.deepseek_client import DeepSeekClient

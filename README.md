@@ -1,6 +1,6 @@
 # MLangChain v3.1 — 面向 DeepSeek 的指令与偏好数据合成工具
 
-一个轻量化、原生对接 **DeepSeek** 的训练数据自动生成与校验工具（核心代码约 3,000 行、13 个模块）。跑完一次流程，可以同时产出两类后训练数据：
+一个轻量化、原生对接 **DeepSeek** 的训练数据自动生成与校验工具（核心代码约 3,000 行、14 个模块）。跑完一次流程，可以同时产出两类后训练数据：
 - **指令微调数据（SFT）**：支持 OpenAI `messages`、ShareGPT、Alpaca 格式，用 `deepseek-reasoner` 时还能自动保留纯净的 `<think>` 推理过程；
 - **偏好对比数据（DPO / ORPO）**：自动把生成和改写过程中表现更好和较差的版本整理成 `chosen / rejected` 数据对。
 
@@ -96,8 +96,8 @@ python main.py -t "对比 RoPE 与 ALiBi 的长上下文外推权衡" --model de
 python main.py -i data/input/sample_tasks.txt -o data/output/batch_v1 \
   --formats messages,sharegpt,alpaca --concurrency 4 --best-of-n 2
 
-# 复现 60 题消融实验
-PYTHONPATH=. python scripts/run_ablation.py
+# 复现 60 题消融实验（默认读取 data/benchmarks 下的 HumanEval.jsonl 与 sanitized-mbpp.json）
+PYTHONPATH=. python scripts/run_ablation.py --bench-dir data/benchmarks
 ```
 
 ---
@@ -120,7 +120,7 @@ pytest -v
 
 ---
 
-## 目录结构（13 个核心模块）
+## 目录结构（14 个核心模块）
 
 ```text
 MLangChain/

@@ -17,8 +17,10 @@ against the benchmark's official ground-truth unit tests (never exposed to the p
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import os
 import random
 import statistics
 import time
@@ -35,7 +37,7 @@ from src.core.code_sandbox import (
 from src.graph.workflow import SynthesisWorkflow
 from src.llm.deepseek_client import DeepSeekClient
 
-BENCH_DIR = Path("/root/autodl-tmp/hf_benchmarks")
+DEFAULT_BENCH_DIR = Path(os.environ.get("MLC_BENCHMARK_DIR", "data/benchmarks"))
 OUT_DIR = Path("data/output/ablation_hf60")
 SUMMARY_PATH = OUT_DIR / "ablation_summary.json"
 SAMPLE_CACHE = OUT_DIR / "sampled_60_tasks.json"
@@ -82,10 +84,18 @@ ARMS = [
 ]
 
 
-def prepare_sampled_tasks() -> List[Dict[str, Any]]:
+def prepare_sampled_tasks(bench_dir: Path) -> List[Dict[str, Any]]:
     """Build deterministic 60-task stratified sample (30 HumanEval + 30 Sanitized-MBPP)."""
     if SAMPLE_CACHE.exists():
         return json.loads(SAMPLE_CACHE.read_text(encoding="utf-8"))
+
+    he_path = bench_dir / "HumanEval.jsonl"
+    mbpp_path = bench_dir / "sanitized-mbpp.json"
+    if not he_path.exists() or not mbpp_path.exists():
+        raise FileNotFoundError(
+            f"未在 {bench_dir} 找到 HumanEval.jsonl 或 sanitized-mbpp.json。"
+            "请从 openai/human-eval 与 google-research/mbpp 下载并放入该目录，或通过 --bench-dir 指定路径。"
+        )
 
     sb = CodeSandbox(timeout=5.0, memory_mb=512)
     rng = random.Random(SEED)
@@ -93,7 +103,7 @@ def prepare_sampled_tasks() -> List[Dict[str, Any]]:
     # 1. HumanEval pool (exclude only canonical solutions requiring blocked eval/sys)
     he_raw = [
         json.loads(ln)
-        for ln in (BENCH_DIR / "HumanEval.jsonl").read_text(encoding="utf-8").splitlines()
+        for ln in he_path.read_text(encoding="utf-8").splitlines()
         if ln.strip()
     ]
     rng.shuffle(he_raw)
@@ -120,7 +130,7 @@ def prepare_sampled_tasks() -> List[Dict[str, Any]]:
         )
 
     # 2. Sanitized-MBPP pool (include public interface stub per standard MBPP eval protocol)
-    mbpp_raw = json.loads((BENCH_DIR / "sanitized-mbpp.json").read_text(encoding="utf-8"))
+    mbpp_raw = json.loads(mbpp_path.read_text(encoding="utf-8"))
     rng.shuffle(mbpp_raw)
     mbpp_selected: List[Dict[str, Any]] = []
     for row in mbpp_raw:
@@ -291,7 +301,11 @@ async def run_arm(arm: Dict[str, Any], tasks: List[Dict[str, Any]]) -> Dict[str,
 
 
 async def main() -> None:
-    tasks = prepare_sampled_tasks()
+    parser = argparse.ArgumentParser(description="Run 3-way N=60 HumanEval + Sanitized-MBPP ablation")
+    parser.add_argument("--bench-dir", type=Path, default=DEFAULT_BENCH_DIR, help="Directory with HumanEval.jsonl and sanitized-mbpp.json")
+    args = parser.parse_args()
+
+    tasks = prepare_sampled_tasks(args.bench_dir)
     summaries = []
     for arm in ARMS:
         print(f"\n=== Running {arm['label']} (N={len(tasks)}) ===")
