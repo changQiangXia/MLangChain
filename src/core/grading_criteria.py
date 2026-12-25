@@ -1,238 +1,114 @@
-"""
-Grading Criteria
-动态评分标准 - 基于任务类型的差异化评分
+"""Task-aware, anti-slop grading rubrics.
 
-解决"字数暴力"问题，为不同类型任务应用不同评分维度。
+Designed to avoid two classic synthetic-data failure modes:
+1. Verbosity bias (rewarding padded length over accuracy and conciseness)
+2. Metric hallucination (forcing models to invent fake benchmark numbers)
 """
 
-from typing import Dict, List, Optional, Callable
+from __future__ import annotations
+
+from typing import Dict, List
 from pydantic import BaseModel, Field
-from enum import Enum
 
-from src.core.task_classifier import TaskType
-
-
-class Dimension(BaseModel):
-    """评分维度定义"""
-    name: str = Field(description="维度名称")
-    description: str = Field(description="维度描述")
-    max_score: float = Field(description="最高分", ge=0)
-    weight: float = Field(description="权重", ge=0, le=1)
+from src.schemas import TaskType
 
 
-class TaskCriteria(BaseModel):
-    """任务类型的评分标准"""
-    task_type: TaskType
+class RubricDimension(BaseModel):
+    name: str
     description: str
-    min_length: Optional[int] = Field(default=None, description="最小字数要求（None表示不检查）")
-    dimensions: List[Dimension]
-    special_checks: List[str] = Field(default_factory=list, description="特殊检查项")
-    length_check_enabled: bool = Field(default=True, description="是否启用字数检查")
+    max_score: float = Field(gt=0.0)
 
 
-class GradingCriteria:
-    """
-    动态评分标准管理器
-    
-    根据任务类型返回不同的评分维度和标准。
-    """
-    
-    # 预定义的评分标准
-    CRITERIA_MAP: Dict[TaskType, TaskCriteria] = {
-        TaskType.CODE: TaskCriteria(
-            task_type=TaskType.CODE,
-            description="编程/代码生成任务",
-            min_length=None,  # 代码类不看字数！
-            length_check_enabled=False,
-            dimensions=[
-                Dimension(name="correctness", description="代码正确性（能否正确运行）", max_score=3.0, weight=0.3),
-                Dimension(name="readability", description="代码可读性（命名、结构）", max_score=2.0, weight=0.2),
-                Dimension(name="efficiency", description="代码效率（时间/空间复杂度）", max_score=2.0, weight=0.2),
-                Dimension(name="completeness", description="功能完整性（边界处理）", max_score=2.0, weight=0.2),
-                Dimension(name="documentation", description="文档/注释", max_score=1.0, weight=0.1),
-            ],
-            special_checks=["syntax_valid", "can_execute", "has_comments", "has_test_cases"]
-        ),
-        
-        TaskType.REASONING: TaskCriteria(
-            task_type=TaskType.REASONING,
-            description="逻辑推理/数学证明任务",
-            min_length=100,  # 推理类需要一定长度展示思维链
-            length_check_enabled=True,
-            dimensions=[
-                Dimension(name="logic_chain", description="逻辑链条完整性（CoT）", max_score=3.0, weight=0.3),
-                Dimension(name="correctness", description="结论正确性", max_score=2.5, weight=0.25),
-                Dimension(name="clarity", description="逻辑清晰度", max_score=2.0, weight=0.2),
-                Dimension(name="depth", description="推理深度", max_score=1.5, weight=0.15),
-                Dimension(name="expression", description="表达质量", max_score=1.0, weight=0.1),
-            ],
-            special_checks=["has_cot", "logic_valid"]
-        ),
-        
-        TaskType.EXPLANATION: TaskCriteria(
-            task_type=TaskType.EXPLANATION,
-            description="概念解释/知识问答任务",
-            min_length=200,  # 解释类需要字数保证完整性
-            length_check_enabled=True,
-            dimensions=[
-                Dimension(name="accuracy", description="内容准确性", max_score=2.5, weight=0.25),
-                Dimension(name="completeness", description="内容完整性", max_score=2.5, weight=0.25),
-                Dimension(name="practicality", description="实用性（具体例子）", max_score=2.0, weight=0.2),
-                Dimension(name="depth", description="深度（原理/机制）", max_score=2.0, weight=0.2),
-                Dimension(name="expression", description="表达质量", max_score=1.0, weight=0.1),
-            ],
-            special_checks=["has_examples", "has_principle"]
-        ),
-        
-        TaskType.CREATIVE: TaskCriteria(
-            task_type=TaskType.CREATIVE,
-            description="创意写作/开放式问答任务",
-            min_length=300,  # 创意类需要丰富度
-            length_check_enabled=True,
-            dimensions=[
-                Dimension(name="creativity", description="创意/原创性", max_score=3.0, weight=0.3),
-                Dimension(name="coherence", description="连贯性", max_score=2.5, weight=0.25),
-                Dimension(name="engagement", description="吸引力/趣味性", max_score=2.0, weight=0.2),
-                Dimension(name="richness", description="内容丰富度", max_score=1.5, weight=0.15),
-                Dimension(name="expression", description="语言表达", max_score=1.0, weight=0.1),
-            ],
-            special_checks=["originality", "emotional_impact"]
-        ),
-        
-        TaskType.CHITCHAT: TaskCriteria(
-            task_type=TaskType.CHITCHAT,
-            description="闲聊/对话任务",
-            min_length=20,  # 闲聊类字数要求低
-            length_check_enabled=True,
-            dimensions=[
-                Dimension(name="appropriateness", description="回答得体性", max_score=3.0, weight=0.3),
-                Dimension(name="helpfulness", description="有帮助性", max_score=3.0, weight=0.3),
-                Dimension(name="naturalness", description="自然度", max_score=2.0, weight=0.2),
-                Dimension(name="conciseness", description="简洁性", max_score=1.0, weight=0.1),
-                Dimension(name="friendliness", description="友好度", max_score=1.0, weight=0.1),
-            ],
-            special_checks=[]
-        ),
-        
-        TaskType.UNKNOWN: TaskCriteria(
-            task_type=TaskType.UNKNOWN,
-            description="未知类型（使用通用标准）",
-            min_length=150,
-            length_check_enabled=True,
-            dimensions=[
-                Dimension(name="accuracy", description="准确性", max_score=2.5, weight=0.25),
-                Dimension(name="completeness", description="完整性", max_score=2.5, weight=0.25),
-                Dimension(name="practicality", description="实用性", max_score=2.0, weight=0.2),
-                Dimension(name="depth", description="深度", max_score=2.0, weight=0.2),
-                Dimension(name="expression", description="表达", max_score=1.0, weight=0.1),
-            ],
-            special_checks=[]
-        ),
-    }
-    
-    @classmethod
-    def get_criteria(cls, task_type: TaskType) -> TaskCriteria:
-        """
-        获取指定任务类型的评分标准
-        
-        Args:
-            task_type: 任务类型
-            
-        Returns:
-            TaskCriteria: 评分标准
-        """
-        return cls.CRITERIA_MAP.get(task_type, cls.CRITERIA_MAP[TaskType.UNKNOWN])
-    
-    @classmethod
-    def check_length(cls, task_type: TaskType, output_length: int) -> tuple[bool, float]:
-        """
-        检查字数是否符合要求
-        
-        Args:
-            task_type: 任务类型
-            output_length: 输出字数
-            
-        Returns:
-            (是否通过, 扣分)
-        """
-        criteria = cls.get_criteria(task_type)
-        
-        # 如果禁用字数检查，直接通过
-        if not criteria.length_check_enabled:
-            return True, 0.0
-        
-        # 如果没有最小字数要求，直接通过
-        if criteria.min_length is None:
-            return True, 0.0
-        
-        # 检查字数
-        if output_length >= criteria.min_length:
-            return True, 0.0
-        
-        # 计算扣分（低于要求越多，扣分越多）
-        ratio = output_length / criteria.min_length
-        if ratio >= 0.75:  # 达到75%，扣少量分
-            deduction = 0.5
-        elif ratio >= 0.5:  # 达到50%，扣中等分
-            deduction = 1.0
-        else:  # 低于50%，扣大量分
-            deduction = 2.0
-        
-        return False, deduction
-    
-    @classmethod
-    def get_total_score(cls, task_type: TaskType) -> float:
-        """获取指定类型的总分"""
-        criteria = cls.get_criteria(task_type)
-        return sum(d.max_score for d in criteria.dimensions)
-    
-    @classmethod
-    def generate_prompt_section(cls, task_type: TaskType) -> str:
-        """
-        生成 Prompt 中的评分标准部分
-        
-        Args:
-            task_type: 任务类型
-            
-        Returns:
-            str: Prompt 文本
-        """
-        criteria = cls.get_criteria(task_type)
-        
-        lines = [
-            f"## 任务类型: {criteria.description}",
-            "",
-            "### 评分维度",
-        ]
-        
-        for dim in criteria.dimensions:
-            lines.append(f"- {dim.name} (0-{dim.max_score}分): {dim.description} [权重{dim.weight:.0%}]")
-        
-        if criteria.special_checks:
-            lines.extend([
-                "",
-                "### 特殊检查项",
-                "必须检查以下项目："
-            ])
-            for check in criteria.special_checks:
-                lines.append(f"- {check}")
-        
-        if criteria.length_check_enabled and criteria.min_length:
-            lines.extend([
-                "",
-                f"### 字数要求: 最少 {criteria.min_length} 字",
-                f"（当前类型 {'启用' if criteria.length_check_enabled else '禁用'} 字数检查）"
-            ])
-        else:
-            lines.extend([
-                "",
-                "### 字数要求: 无（本类型不看字数，看内容质量）"
-            ])
-        
+class TaskRubric(BaseModel):
+    task_type: TaskType
+    title: str
+    dimensions: List[RubricDimension]
+    anti_patterns: List[str]
+
+    def render_prompt_block(self) -> str:
+        lines = [f"### 任务类型：{self.title}", "", "#### 评分维度（总分 10 分）"]
+        for dim in self.dimensions:
+            lines.append(f"- **{dim.name}** (0-{dim.max_score:g}分): {dim.description}")
+        lines.extend(["", "#### 明确扣分项（Anti-Patterns）"])
+        for item in self.anti_patterns:
+            lines.append(f"- {item}")
         return "\n".join(lines)
 
 
-# 便捷函数
-def get_grading_criteria(task_type: TaskType) -> TaskCriteria:
-    """获取评分标准"""
-    return GradingCriteria.get_criteria(task_type)
+RUBRIC_MAP: Dict[TaskType, TaskRubric] = {
+    TaskType.CODE: TaskRubric(
+        task_type=TaskType.CODE,
+        title="代码生成与算法实现",
+        dimensions=[
+            RubricDimension(name="correctness", description="逻辑与边界条件正确，真正解决题目需求", max_score=4.0),
+            RubricDimension(name="efficiency", description="时间/空间复杂度合理，无明显性能缺陷", max_score=2.0),
+            RubricDimension(name="readability", description="命名清晰、结构干净、必要注释与类型标注", max_score=2.0),
+            RubricDimension(name="explanation", description="思路与复杂度说明简明准确", max_score=2.0),
+        ],
+        anti_patterns=[
+            "代码文不对题、仅写空壳函数或伪代码占位（直接 ≤4 分）",
+            "忽略明显边界条件（空输入、负数、越界等）",
+            "过度堆砌无关废话稀释核心代码",
+        ],
+    ),
+    TaskType.REASONING: TaskRubric(
+        task_type=TaskType.REASONING,
+        title="逻辑推理与数学推导",
+        dimensions=[
+            RubricDimension(name="final_correctness", description="最终结论/计算结果完全正确", max_score=3.5),
+            RubricDimension(name="reasoning_rigor", description="推导步骤严密、无跳步和循环论证", max_score=3.5),
+            RubricDimension(name="clarity", description="符号定义清楚、层次分明", max_score=2.0),
+            RubricDimension(name="conciseness", description="直击要害，无冗余套话", max_score=1.0),
+        ],
+        anti_patterns=[
+            "过程看似严谨但最终答案错误（总分不得高于 5 分）",
+            "凭空编造定理或跳过关键推导步骤",
+        ],
+    ),
+    TaskType.EXPLANATION: TaskRubric(
+        task_type=TaskType.EXPLANATION,
+        title="概念解析与技术问答",
+        dimensions=[
+            RubricDimension(name="accuracy", description="技术细节、术语与原理准确无幻觉", max_score=3.5),
+            RubricDimension(name="depth", description="讲清本质机制、适用边界与权衡，而非停留在定义复读", max_score=3.0),
+            RubricDimension(name="clarity", description="结构清晰，恰当使用直觉类比或简短示例", max_score=2.0),
+            RubricDimension(name="conciseness", description="信息密度高，无注水八股文", max_score=1.5),
+        ],
+        anti_patterns=[
+            "为了凑字数硬塞空泛套话或无根据的虚构百分比/benchmark 数字（严重扣分）",
+            "把简单概念写成冗长模板八股",
+        ],
+    ),
+    TaskType.CREATIVE: TaskRubric(
+        task_type=TaskType.CREATIVE,
+        title="创意写作与表达",
+        dimensions=[
+            RubricDimension(name="alignment", description="准确满足主题、体裁与约束条件", max_score=3.0),
+            RubricDimension(name="originality", description="构思新颖、有具体意象而非陈词滥调", max_score=3.0),
+            RubricDimension(name="coherence", description="节奏流畅、前后呼应", max_score=2.0),
+            RubricDimension(name="style", description="语言自然有质感，无生硬 AI 翻译腔", max_score=2.0),
+        ],
+        anti_patterns=[
+            "充满机械式“总而言之/综上所述/值得注意的是”等 AI 模板腔",
+            "偏离用户指定的风格或约束",
+        ],
+    ),
+    TaskType.QA: TaskRubric(
+        task_type=TaskType.QA,
+        title="通用指令与实用问答",
+        dimensions=[
+            RubricDimension(name="helpfulness", description="直接、切实解决用户问题", max_score=3.5),
+            RubricDimension(name="accuracy", description="事实可靠，不确定时如实说明而不编造", max_score=3.0),
+            RubricDimension(name="completeness", description="覆盖关键方面与必要注意事项", max_score=2.0),
+            RubricDimension(name="conciseness", description="篇幅与问题复杂度匹配，简洁自然", max_score=1.5),
+        ],
+        anti_patterns=[
+            "答非所问或过度发散",
+            "强行拉长篇幅、编造虚假数据或来源",
+        ],
+    ),
+}
+
+
+def get_rubric(task_type: TaskType) -> TaskRubric:
+    return RUBRIC_MAP.get(task_type, RUBRIC_MAP[TaskType.QA])

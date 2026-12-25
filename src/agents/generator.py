@@ -1,224 +1,191 @@
-"""
-Generator Agent
-基于搜索结果或知识库生成初始指令数据 (Alpaca格式)
-"""
+"""Task-aware SFT Generator Agent with Best-of-N parallel sampling."""
 
-from typing import Optional
-from langchain_core.prompts import ChatPromptTemplate
+from __future__ import annotations
 
-from config.settings import settings
-from src.state import AlpacaData, GraphState
-from src.tools.search_tool import SearchTool
-from src.llm_factory import create_llm
-from src.core.few_shot_examples import get_few_shot_prompt
-from src.core.safe_json_utils import safe_json_loads
+import asyncio
+from typing import List, Optional
+
+from src.llm.deepseek_client import LLMClientProtocol
+from src.schemas import SFTExample, TaskType
+
+
+_TASK_GUIDANCE: dict[TaskType, str] = {
+    TaskType.CODE: (
+        "提供完整、可直接运行的 Python 代码（放在 ```python 代码块中），"
+        "包含清晰的类型标注、必要注释、边界条件处理，并简明说明核心思路与时间/空间复杂度。"
+        "不要使用 os/sys/subprocess/open 等系统 I/O 或危险操作。"
+    ),
+    TaskType.REASONING: (
+        "分步骤严密推导，先明确已知条件与符号，再逐步推理直至最终结论，"
+        "确保每一步逻辑成立、计算无误，避免跳步或空洞套话。"
+    ),
+    TaskType.EXPLANATION: (
+        "直击核心机制与本质权衡，结构清晰、信息密度高。"
+        "严禁为凑字数注水，严禁编造未经证实的百分比、年份或虚构 benchmark 数据。"
+    ),
+    TaskType.CREATIVE: (
+        "紧扣主题与风格约束，表达自然、有具体画面感与节奏感，避免机械化 AI 模板腔。"
+    ),
+    TaskType.QA: (
+        "直接、准确、实用地回应问题，篇幅与问题复杂度匹配；不确定处如实说明，不编造事实。"
+    ),
+}
+
+_TEMP_SCHEDULES: dict[int, list[float]] = {
+    1: [0.6],
+    2: [0.45, 0.85],
+    3: [0.35, 0.65, 0.90],
+    4: [0.30, 0.55, 0.75, 0.95],
+    5: [0.25, 0.45, 0.65, 0.80, 0.95],
+}
+
+# Orthogonal strategy hints reduce common-mode errors across Best-of-N candidates at $0 extra cost
+_DIVERSE_STYLES: dict[TaskType, list[str]] = {
+    TaskType.CODE: [
+        "策略侧重：优先清晰简洁、惯用 Pythonic 写法，善用标准库高效数据结构。",
+        "策略侧重：侧重显式底层数据结构与严密边界防御（空输入、0/负数、重复更新、防原地篡改）。",
+        "策略侧重：先在思路中显式列出核心状态不变量，再写出无隐藏复杂度陷阱的高可读实现。",
+    ],
+    TaskType.REASONING: [
+        "策略侧重：严格形式化定义符号并逐步推演，每一步均注明依据。",
+        "策略侧重：先给直觉几何/概率解释，再给出严密推导与前提失效边界。",
+        "策略侧重：重点检查隐含假设与边界特例，给出无跳步的完整证明。",
+    ],
+    TaskType.EXPLANATION: [
+        "策略侧重：从底层机制与数学/系统本质切入，剖析核心权衡。",
+        "策略侧重：结合真实工程排障场景，讲清适用边界与典型失败模式。",
+        "策略侧重：结构化对比相近方案的异同，直击本质不废话。",
+    ],
+}
 
 
 class GeneratorAgent:
-    """
-    生成器 Agent：负责生成高质量的指令微调数据
-    """
-    
-    def __init__(self, model_name: Optional[str] = None):
-        """
-        初始化生成器
-        
-        Args:
-            model_name: 使用的模型名称，默认使用配置中的 default_model
-        """
-        self.model_name = model_name or settings.default_model
-        self.llm = create_llm(model_name=self.model_name, temperature=0.7)
-        self.search_tool = SearchTool()
-        
-    def _get_generation_prompt(self, use_few_shot: bool = True) -> ChatPromptTemplate:
-        """
-        获取生成任务的 Prompt 模板 - 注入 Few-Shot 示例 (Strategy 3)
-        """
-        # 获取 Few-Shot 示例
-        few_shot_text = ""
-        if use_few_shot:
-            try:
-                few_shot_text = get_few_shot_prompt(n=1)
-            except Exception as e:
-                print(f"[Generator] Few-Shot加载失败: {e}")
-        
-        system_template = f"""你是一个专业的指令微调数据生成专家。
-你的任务是基于提供的主题，生成**卓越质量**的 Alpaca 格式训练数据。
+    """Generates one or multiple diverse SFT candidates using DeepSeek."""
 
-{few_shot_text}
+    def __init__(self, llm: LLMClientProtocol, model: Optional[str] = None):
+        self.llm = llm
+        self.model = model
 
-## Alpaca 格式要求
-- instruction: 清晰、具体、有深度的指令
-- input: 上下文（可为空）
-- output: **非常详细、全面、深入**的回答（**至少400字**，参考范例）
-
-## 高质量回答的标准（必须满足）
-1. **内容深度**：不只讲概念，要深入解释原理、机制（参考范例的Transformer详解）
-2. **具体例子**：至少包含3个具体的实际应用例子（具体到公司/产品/数据）
-3. **结构化**：使用标题、段落、列表等方式组织内容
-4. **准确性**：专业术语正确，内容无错误
-5. **实用性**：读者能从中获得实际价值
-
-## 参考范例的结构特点
-- 分多个章节系统讲解
-- 包含数学公式或代码（如适用）
-- 提供真实应用案例和量化指标
-- 分析优缺点
-
-## 警告
-- 少于300字的回答会被评为低质量
-- 没有具体例子（具体到公司）会被扣分
-- 泛泛而谈、空洞的内容会被打低分
-"""
-
-        human_template = """主题：{task_description}
-
-{search_context}
-
-请生成一条**卓越质量**的指令数据。
-
-## 严格要求（参考满分范例的质量）
-1. 回答必须 **≥400字**，深入、全面、结构化
-2. 必须包含 **3个具体例子**（具体到公司/产品/量化数据）
-3. 必须涵盖：**定义**、**原理/机制**、**应用场景**、**优缺点**
-4. 如果涉及算法，提供**复杂度分析**或**关键代码**
-5. 例子格式：**技术名称 + 具体场景 + 量化效果**
-
-## 例子质量要求（重要）
-- ❌ 错误例子："用于图像识别"
-- ✅ 正确例子："ResNet-50在ImageNet图像分类中达到76.2%准确率"
-- ✅ 正确例子："Tesla FSD使用CNN进行实时道路物体检测，误报率<0.1%"
-- ✅ 正确例子："GPT-4在MMLU基准测试中达到86.4%准确率"
-
-## 输出格式（严格JSON）
-**重要：output 必须是单个字符串，不要输出成对象！**
-
-```json
-{{
-  "instruction": "请详细解释{task_description}的概念、原理和应用",
-  "input": "",
-  "output": "## 1. 概念定义\\n...\\n\\n## 2. 工作原理\\n...\\n\\n## 3. 具体应用案例\\n1. **[公司/产品]**：[场景]，[效果]\\n2. **[公司/产品]**：[场景]，[效果]\\n3. **[公司/产品]**：[场景]，[效果]\\n\\n## 4. 优缺点分析\\n...\\n\\n## 5. 总结"
-}}
-```
-
-记住：目标是**9分以上**的质量，参考范例的深度和结构！
-"""
-
-        return ChatPromptTemplate.from_messages([
-            ("system", system_template),
-            ("human", human_template)
-        ])
-    
-    def generate(
-        self, 
-        task_description: str,
-        search_results: Optional[list] = None
-    ) -> AlpacaData:
-        """
-        生成指令数据
-        
-        Args:
-            task_description: 任务描述/主题
-            search_results: 可选的搜索结果，用于参考
-            
-        Returns:
-            AlpacaData 对象
-        """
-        # 准备搜索上下文
-        if search_results is None:
-            search_context = self.search_tool.get_context_for_generation(task_description)
-        else:
-            search_context = ""
-            if search_results:
-                context_parts = []
-                for i, result in enumerate(search_results, 1):
-                    title = result.get("title", "")
-                    content = result.get("content", "")
-                    if content:
-                        context_parts.append(f"[{i}] {title}\n{content}")
-                search_context = "\n\n".join(context_parts)
-        
-        if search_context:
-            search_context = f"参考信息：\n{search_context}"
-        
-        # 构建 Prompt 并调用 LLM（带重试）
-        prompt = self._get_generation_prompt()
-        chain = prompt | self.llm
-        
-        # 带重试的 API 调用
-        max_retries = 3
-        response = None
-        
-        for attempt in range(max_retries):
-            try:
-                response = chain.invoke({
-                    "task_description": task_description,
-                    "search_context": search_context
-                })
-                break
-            except Exception as e:
-                if "timeout" in str(e).lower() or "read operation" in str(e).lower():
-                    print(f"[Generator] API 超时，重试 {attempt + 1}/{max_retries}...")
-                    if attempt == max_retries - 1:
-                        raise  # 最后一次重试失败则抛出异常
-                    import time
-                    time.sleep(2 ** attempt)
-                else:
-                    raise
-        
-        # 解析 JSON 输出
-        try:
-            content = response.content if response is not None else ""
-            data = safe_json_loads(content, default=None)
-            if not isinstance(data, dict):
-                raise ValueError("JSON parsing returned non-dict data")
-            if not isinstance(data.get("output", ""), str):
-                data["output"] = str(data.get("output", ""))
-            return AlpacaData(**data)
-            
-        except Exception as e:
-            print(f"[Generator Error] JSON 解析失败: {e}")
-            # 返回一个带有错误信息的默认数据
-            return AlpacaData(
-                instruction=task_description,
-                input="",
-                output=f"生成失败，请重试。错误: {e}"
+    def _build_messages(
+        self,
+        instruction: str,
+        task_type: TaskType,
+        local_context: str = "",
+        style_hint: str = "",
+    ) -> list[dict[str, str]]:
+        guidance = _TASK_GUIDANCE.get(task_type, _TASK_GUIDANCE[TaskType.QA])
+        style_block = f"\n{style_hint}" if style_hint else ""
+        system_prompt = (
+            "你是一个高质量大模型微调数据（SFT）合成专家。\n"
+            f"当前任务类型：{task_type.value}。\n"
+            f"生成原则：{guidance}{style_block}\n\n"
+            "请以严格 JSON 格式返回，字段如下：\n"
+            '{"instruction": "最终指令（保持或微调使其清晰）", "input": "", "output": "高质量回答（Markdown 字符串）"}\n'
+            "注意：output 必须是字符串，不要嵌套对象；如无额外输入上下文，input 留空字符串。"
+        )
+        user_content = f"目标指令：{instruction}"
+        if local_context.strip():
+            user_content += (
+                f"\n\n本地参考资料（请优先依据以下资料作答，不要编造资料之外的精确数字）：\n"
+                f"{local_context.strip()}"
             )
-    
-    def __call__(self, state: GraphState) -> GraphState:
-        """
-        作为 LangGraph Node 调用
-        
-        Args:
-            state: 当前状态
-            
-        Returns:
-            更新后的状态
-        """
-        print(f"\n[Generator] 正在生成指令数据... (迭代: {state['iteration_count']})")
-        
-        task = state["task_description"]
-        search_results = state.get("search_results")
-        
-        # 生成数据
-        draft = self.generate(task, search_results)
-        
-        # 更新状态
-        state["current_draft"] = draft
-        state["iteration_count"] = state.get("iteration_count", 0) + 1
-        
-        print(f"[Generator] 生成完成: {draft.instruction[:50]}...")
-        
-        return state
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
 
+    @staticmethod
+    def _is_reasoner_model(model: Optional[str]) -> bool:
+        return bool(model) and ("reasoner" in model.lower() or "r1" in model.lower())
 
-# 便捷函数
-def generate_instruction_data(
-    task_description: str,
-    search_results: Optional[list] = None
-) -> AlpacaData:
-    """
-    快速生成指令数据，无需实例化类
-    """
-    agent = GeneratorAgent()
-    return agent.generate(task_description, search_results)
+    async def generate_one(
+        self,
+        instruction: str,
+        task_type: TaskType,
+        *,
+        temperature: float = 0.6,
+        local_context: str = "",
+        style_hint: str = "",
+    ) -> SFTExample:
+        # For reasoning models (e.g. deepseek-reasoner), request direct Markdown rather than
+        # a JSON wrapper so `reasoning_content` stays 100% pure domain reasoning without JSON chatter.
+        if self._is_reasoner_model(self.model):
+            guidance = _TASK_GUIDANCE.get(task_type, _TASK_GUIDANCE[TaskType.QA])
+            style_suffix = f" {style_hint}" if style_hint else ""
+            user_content = instruction
+            if local_context.strip():
+                user_content += f"\n\n参考资料：\n{local_context.strip()}"
+            messages = [
+                {"role": "system", "content": f"请直接给出高质量解答。要求：{guidance}{style_suffix}"},
+                {"role": "user", "content": user_content},
+            ]
+            resp = await self.llm.complete(
+                messages,
+                model=self.model,
+                temperature=temperature,
+                max_tokens=4096,
+                json_mode=False,
+            )
+            final_output = resp.content.strip()
+            if not final_output:
+                raise ValueError("Reasoner 返回了空回答")
+            return SFTExample(
+                instruction=instruction.strip(),
+                input="",
+                output=final_output,
+                reasoning_trace=resp.reasoning_content,
+            )
+
+        messages = self._build_messages(
+            instruction,
+            task_type,
+            local_context=local_context,
+            style_hint=style_hint,
+        )
+        data, resp = await self.llm.complete_json(
+            messages,
+            model=self.model,
+            temperature=temperature,
+            max_tokens=4096,
+        )
+        final_instruction = str(data.get("instruction") or instruction).strip()
+        final_input = str(data.get("input") or "").strip()
+        final_output = str(data.get("output") or "").strip()
+        if not final_output:
+            raise ValueError("Generator 返回了空的 output 字段")
+
+        return SFTExample(
+            instruction=final_instruction,
+            input=final_input,
+            output=final_output,
+            reasoning_trace=resp.reasoning_content,
+        )
+
+    async def generate_candidates(
+        self,
+        instruction: str,
+        task_type: TaskType,
+        *,
+        n: int = 2,
+        local_context: str = "",
+    ) -> List[SFTExample]:
+        """Generate N diverse candidates concurrently with per-call temperature & strategy hints."""
+        n = max(1, min(5, n))
+        temps = _TEMP_SCHEDULES.get(n, [0.5 + 0.1 * i for i in range(n)])
+        styles = _DIVERSE_STYLES.get(task_type, []) if n > 1 else []
+        tasks = [
+            self.generate_one(
+                instruction,
+                task_type,
+                temperature=t,
+                local_context=local_context,
+                style_hint=styles[idx % len(styles)] if styles else "",
+            )
+            for idx, t in enumerate(temps)
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        candidates = [r for r in results if isinstance(r, SFTExample)]
+        if not candidates:
+            first_err = next((r for r in results if isinstance(r, Exception)), RuntimeError("生成失败"))
+            raise first_err
+        return candidates

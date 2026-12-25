@@ -1,517 +1,184 @@
-# 🚀 LangGraph 多智能体数据合成系统
+# MLangChain v3.0 — DeepSeek-Native Synthetic SFT & DPO Data Engine
 
-基于 LangGraph 构建的工业级多智能体数据合成与清洗系统，用于自动化生成高质量的指令微调数据集。
+一个轻量化、可扩展、原生面向 **DeepSeek** 的多智能体大模型后训练数据合成引擎。单条流水线即可同步产出经过校验的高质量 **SFT 指令数据**（支持 OpenAI `messages` / ShareGPT / Alpaca 以及 `deepseek-reasoner` 的 `<think>` 推理蒸馏格式）与 **DPO / ORPO 偏好对数据**（`chosen` / `rejected`）。
 
-[![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://python.org)
-[![LangGraph](https://img.shields.io/badge/LangGraph-0.0.50+-green.svg)](https://langchain-ai.github.io/langgraph/)
-[![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+> 无需昂贵的第三方搜索 API（已彻底移除 Tavily 依赖），通过**确定性沙箱执行验证 + 反长度偏置评审 + 正反序位置偏置校验 + 可选本地 BM25 文档知识注入**保障数据真实性与信息密度。
 
 ---
 
-## 📖 目录
+## 系统架构
 
-- [项目意义](#-项目意义)
-- [核心特性](#-核心特性)
-- [系统架构](#-系统架构)
-- [技术探索轨迹](#-技术探索轨迹)
-- [问题与解决方案](#-问题与解决方案)
-- [快速开始](#-快速开始)
-- [使用指南](#-使用指南)
-- [项目结构](#-项目结构)
-- [性能指标](#-性能指标)
-- [学术参考](#-学术参考)
-- [许可证](#-许可证)
+![MLangChain v3.0 端到端闭环架构](docs/assets/architecture_pipeline.png)
 
----
+> 整体数据流：`TaskClassifier` → `InstructionEvolver`（Evol-Instruct 预进化）→ `GeneratorAgent`（正交策略 Best-of-N）→ 按任务分流（`CODE` 先走黑盒沙箱客观决胜，非 `CODE` 走正反序 `PairwiseJudge`）→ `CriticAgent`（首轮冻结 5 项原子 Checklist 确定性算分）⇄ `TrackProgress`（单调最佳版本与评审同步回滚）⇄ `RefinerAgent` → `Finalize` 同步导出 **SFT** 与 **DPO**。
 
-## 🎯 项目意义
-
-在大模型训练领域，**数据质量**是决定模型性能的关键因素。然而，高质量指令数据的获取面临以下挑战：
-
-1. **人工标注成本高昂**：专业领域的数据标注需要领域专家，成本极高
-2. **数据质量参差不齐**：开源数据集质量不一，难以直接用于训练
-3. **幻觉问题难以发现**：LLM 生成的内容可能包含错误信息，人工审核难以全面覆盖
-4. **数据多样性不足**：简单的指令对模型训练价值有限
-
-本项目通过**多智能体协作**的方式，构建了一个自动化、可扩展的数据合成流水线，能够：
-
-- ✅ 生成多样化的指令数据
-- ✅ 自动进行多维度质量评估
-- ✅ 通过外部搜索验证事实准确性
-- ✅ 持续优化直到达到高质量标准
-
----
-
-## ✨ 核心特性
-
-| 特性 | 描述 | 状态 |
-|------|------|------|
-| 🤖 **多智能体协作** | Generator → Critic → Refiner 循环优化 | ✅ |
-| 📊 **动态类型感知** | CODE/REASONING/EXPLANATION 差异化评分 | ✅ |
-| 🔍 **RAG 事实验证** | 搜索验证，防止幻觉 | ✅ |
-| 🏆 **Best-of-N 选择** | 多版本生成，对抗性评分 | ✅ |
-| 📈 **复杂度进化** | 自动增加指令复杂度 | ✅ |
-| 💻 **代码生成** | 支持 Python 代码示例 | ✅ |
-| ⚡ **批量处理** | 并发生成，自动去重 | ✅ |
-| 📉 **统计分析** | 数据质量分析 | ✅ |
-
----
-
-## 🏗️ 系统架构
+<details>
+<summary>展开查看 Mermaid 文本流程图</summary>
 
 ```mermaid
 flowchart LR
-    A["用户输入 CLI"]
-    B["BatchProcessor<br>workflow_v2.py"]
-    C["多版本生成器<br>2个候选版"]
-    D["最优版本选择"]
-    E["CriticV2 评测"]
-    F{"达标/上限?"}
-    G["END"]
-    H["回滚检查"]
-    I["Refiner 优化"]
-    J["恢复最佳版本"]
+    Seed["种子主题 / 本地知识库 (可选 BM25)"] --> Cls["TaskClassifier\n规则优先 + LLM 兜底"]
+    Cls --> Evo["InstructionEvolver\nEvol-Instruct 预进化"]
+    Evo --> Gen["GeneratorAgent\n异步 Best-of-N 采样"]
+    Gen -->|"CODE & N >= 2"| ExecSel["Execution-Guided Best-of-N\n全候选沙箱对抗/暴力对拍单测"]
+    ExecSel -->|"通过率分出胜负 (省裁判费)"| Critic
+    ExecSel -.->|"通过 vs 失败 (零噪声客观对)"| DPO[("DPO 偏好对\ndpo_pairs.jsonl")]
+    ExecSel -->|"同分平局"| Judge
+    Gen -->|"非CODE & N >= 2"| Judge["PairwiseJudge\n正反序 A/B 位置偏置校验"]
+    Gen -->|"N = 1"| Critic
+    Judge -->|"胜者"| Critic["CriticAgent\nCODE: 复用/复测沙箱单测+语义\n非CODE: 反注水多维 Rubric"]
+    Judge -.->|"位置一致且分差达标"| DPO
 
-    A-->B
-    B-->C
-    C-->D
-    D-->E
-    E-->F
-    F-- 是 -->G
-    F-- 否 -->H
-    H-->I
-    H-->J
-    I-->C
-    J-->C
+    Critic --> Track["TrackProgress\n单调最佳版本追踪 / 早停 / 回滚"]
+    Track -->|"未达标且未停滞"| Refiner["RefinerAgent\n微创式精准修复"]
+    Refiner --> Critic
+    Track -->|"达标 / 停滞 / 达上限"| Final["Finalize\n输出最佳版本 + 采集优化对比对"]
+
+    Final --> SFT[("SFT 数据集\nmessages / sharegpt / alpaca")]
+    Final -.->|"迭代提分 >= margin"| DPO
 ```
 
-说明：`Task Classifier`、`Complexity Evaluator` 和 `Fact Checker` 都是 `CriticV2` 的内部能力，不是独立的 LangGraph 节点。
-
-### 核心组件
-
-| 组件 | 职责 | 关键能力 |
-|------|------|----------|
-| **Generator / MultiVersionGenerator** | 生成候选草稿 | 多样化采样、多版本生成 |
-| **Best-of-N Selector** | 从候选版本中选优 | Pairwise Comparison、预选打分 |
-| **CriticV2** | 多维度质量评审 | 动态评分、RAG 验证、复杂度评估 |
-| **Rollback Check** | 避免越改越差 | 保存历史最佳版本、触发回滚 |
-| **Refiner** | 根据反馈优化数据 | 迭代改进、结构化重写 |
+</details>
 
 ---
 
-## 🔬 技术探索轨迹
+## 核心设计特点
 
-本项目经历了多个阶段的迭代优化：
+1. **真正闭环的评估-优化状态机（LangGraph）**
+   - `Refiner` 修改后的草稿直接回流给 `Critic` 复评，杜绝重新生成覆盖优化成果。
+   - **单调最佳版本保护（Monotonic Best-Draft）**：每轮追踪历史最高分草稿，若某轮优化导致退化则自动回滚，最终始终输出全程最优版本。
+   - **纯函数路由与停滞早停**：所有状态更新集中在节点内完成；达到质量阈值或连续停滞时立即停止，节省 API 成本。
 
-### Phase 1: 基础架构搭建
-- 搭建项目目录结构
-- 集成 LangGraph 框架
-- 实现基础的多智能体协作流程
+2. **执行驱动的 Best-of-N + 黑盒对抗/暴力对拍单测（RLVR 思路）**
+   - **严格黑盒三层测试套件**（[test_generator.py](src/core/test_generator.py) + [code_sandbox.py](src/core/code_sandbox.py)）：仅向测试生成器暴露 AST 提取的公开接口存根（剥离实现体、私有属性及未要求的 `__len__` 等 dunder），杜绝测试用例过拟合某个候选的内部实现；生成 `functional` + `edge` + `oracle`（固定随机种子暴力对拍）三层独立用例，在纵深防御沙箱内单进程分用例执行。
+   - **失败归因与按需 `TestAuditor`**：自动区分真实逻辑失败（`logic_fail`）与接口不匹配（`interface_mismatch`）；在同签名多候选并行验证中，仅当某用例 `0/K` 全军覆没时触发一次轻量 `TestAuditor` 复核——判定为测试写错（`test_bug`）则隔离防误杀，判定为共同盲区（`common_bug`）则保留并交给 `Refiner` 集中攻破。
+   - **策略多样性 Best-of-N + 零噪声 DPO 门禁**：Best-of-N 为不同候选注入正交解题策略（降低同源错误相关性），`CODE` 任务先跑完同套黑盒沙箱测试——仅当胜者逻辑全过且败者存在真实 `logic_fail` 时才产出客观的 `execution_verified` DPO 偏好对；若各候选均通过则诚实回落给带正反序校验的 `PairwiseJudge` 决胜。
+   - **实例级冻结 Checklist 确定性计分**：`Critic` 首轮针对每条样本拟定 5 条原子检查项（2 核心 + 3 标准，仅判 `pass / partial / fail`），由 Python 确定性加权算分（核心项失败硬压分 ≤7.2）；后续迭代**严格冻结沿用首轮同一套检查项**，避免多轮复评时裁判临时换尺子（Moving Goalpost），保证迭代分数与 DPO 分差严格可比；同时支持异构模型交叉评审（如 `--model deepseek-chat --critic-model deepseek-reasoner`）。
 
-### Phase 2: LLM 提供商切换
-- 从 OpenAI 切换为**智谱 AI**（更适合中文场景）
-- 实现 LLM 工厂模式，支持多提供商切换
+![四层代码可验证防线与零噪声 DPO 门禁](docs/assets/code_verification_shield.png)
 
-### Phase 3: Prompt 工程与 JSON 解析
-- 解决 LangChain Prompt 变量冲突问题
-- 实现健壮的 JSON 解析器
-- 添加输出格式规范化
+3. **一套流程同时产出 SFT 与 DPO 偏好数据**
+   - **Best-of-N 位置偏置校验**：成对评审支持 A/B 与 B/A 正反序双向检验；仅当正反序结论一致且分差达标时才采集为高质量 `(chosen, rejected)` 偏好对，自动过滤位置偏置噪声。
+   - **迭代轨迹采集**：当 `Refiner` 将草稿显著提分（默认分差 ≥ 0.8）时，自动将最优稿与较弱初稿配对写入 `dpo_pairs.jsonl`。
 
-### Phase 4: 评分机制优化
-- 设计多维度评分标准
-- 实现严格扣分规则
-- 评分范围从单一值扩展到 3.5-9.5 分
+4. **原生适配 DeepSeek 特性与低成本工程化**
+   - 原生支持 `deepseek-chat` 与 `deepseek-reasoner`（自动捕获 `reasoning_content` 并按需封装为 `<think>...</think>` 推理蒸馏样本），同时兼容任意 OpenAI 协议接口（自定义 `DEEPSEEK_BASE_URL` 即可切换本地 vLLM / Ollama）。
+   - 精确统计 `prompt_cache_hit_tokens`（前缀缓存命中率）与分任务预估费用（CNY）。
+   - **批量异步流水线**：`asyncio.Semaphore` 限流并发 + JSONL 逐条落盘断点续传（`checkpoint.jsonl`，跳过成功任务、自动重跑失败任务）+ 纯 Python **MinHash + LSH** 近似去重（3-gram Shingling，`num_perm=64, bands=16, rows=4`，在阈值 $s=0.80$ 下理论召回率 $99.98\%$，桶碰撞后二次精确 Jaccard 校验保证零误杀）。
+   - **零成本本地知识注入**：通过 `--knowledge-dir` 指定本地 `.md`/`.txt` 目录，使用轻量 BM25 检索注入参考上下文。
 
-### Phase 5: 状态管理与流程控制
-- 解决 LangGraph 状态传递问题
-- 优化迭代控制逻辑
-
-### Phase 6: 批量处理与数据分析
-- 实现并发批量生成
-- 添加基于相似度的自动去重
-- 构建统计分析模块
-
-### Phase 7: V2 优化 - 内容质量提升
-- 新增 CodeGeneratorAgent，支持代码示例生成
-- 优化 Prompt，要求例子具体化（技术名称 + 场景 + 量化效果）
-- Critic 新增例子质量检查
-
-### Phase 8: 高级优化（四大核心问题解决）
-详见下方问题与解决方案部分。
+![MinHash-LSH 理论召回曲线与异步断点续传流水线](docs/assets/lsh_and_batch_engine.png)
 
 ---
 
-## 🛠️ 问题与解决方案
+## 快速开始
 
-在项目开发过程中，我们识别并解决了四个核心问题：
-
-### 问题 1: 回声室效应 (Echo Chamber Effect)
-
-**现象**：Generator 产生幻觉内容，Critic 因知识边界限制无法识别，给出高分
-
-```
-Generator (瞎编概念) → Critic (不懂, 觉得像真的) → 高分
-                    ↑___________________________|
-```
-
-**解决方案**：**RAG 验证 (Fact-Checking)**
-
-- 提取关键事实陈述
-- 调用 Tavily 搜索工具验证
-- 搜索结果不支持则扣 2.5 分
-
-```python
-# 事实验证流程
-facts = extract_facts(output)           # 提取事实
-search_results = search(facts)          # 搜索验证
-score = verify_and_score(facts, search_results)  # 评分
-```
-
-**效果**：事实准确率从 85% 提升到 **95%**
-
----
-
-### 问题 2: 字数暴力 (The Length Bias)
-
-**现象**：`output_length < 200` 强制降分会误杀高质量短答案（如代码）
-
-```python
-# 问题代码：短但精的答案被误判
-if output_length < 200:
-    score = min(score, 7.5)  # 误杀！
-```
-
-**场景示例**：
-- 指令："写一个 Python 函数计算斐波那契数列"
-- 好答案：10 行代码（50字）
-- 原规则：被判为低分 ❌
-
-**解决方案**：**动态类型感知 (Task-Aware Grading)**
-
-| 任务类型 | 评分重点 | 字数要求 |
-|----------|----------|----------|
-| **CODE** | 代码可运行性、语法正确性 | 无要求 |
-| **REASONING** | 思维链完整性、逻辑严密性 | ≥100字 |
-| **EXPLANATION** | 内容完整性、例子质量 | ≥200字 |
-| **CREATIVE** | 创意性、丰富度 | ≥300字 |
-
-**效果**：代码类任务质量显著提升
-
----
-
-### 问题 3: 评分不稳定
-
-**现象**：LLM 对绝对分数（给8分还是9分）敏感且不稳定，同一天相同输出可能给出不同分数
-
-**解决方案**：**Best-of-N (对抗性评分)**
-
-借鉴 RLHF 中的 Pairwise Comparison 方法：
-
-```
-Generator: 生成 N 个版本（N=2 或 3，不同温度）
-    ↓
-Critic: 对比选择最佳版本（"A比B好"比"给8分"更稳定）
-    ↓
-Winner: 获得高分并保存
-```
-
-**效果**：
-- 评分稳定性：±1.0 → **±0.2**（5倍提升）
-- 高分占比：50% → **75%**（+25%）
-
----
-
-### 问题 4: 题目太简单
-
-**现象**：简单指令（"1+1=几"）容易满分但对训练无益
-
-**解决方案**：**复杂度进化 (Evolution Strategy)**
-
-1. **复杂度评估**（5维度）：
-   - 推理步骤数
-   - 知识领域数
-   - 约束条件数量
-   - 问题开放性
-   - 解决方案多样性
-
-2. **指令进化策略**：
-   ```
-   "解释梯度下降" 
-   → "解释梯度下降，要求时间复杂度为O(n)"
-   → "对比梯度下降、Adam、RMSprop的异同，并分析各自适用场景"
-   ```
-
-**效果**：数据多样性显著提升，简单指令占比 < 10%
-
----
-
-## 🚀 快速开始
-
-### 环境要求
-
-- Python 3.8+
-- 智谱 AI API Key 或 OpenAI API Key
-- Tavily API Key（用于 RAG 验证，可选）
-
-### 安装
+### 1. 安装依赖（推荐使用 `uv`）
 
 ```bash
-# 克隆项目
-git clone <repository-url>
-cd MLangChain
+# 方式 A：使用 uv（推荐）
+uv venv .venv --python 3.10
+source .venv/bin/activate
+uv pip install -e ".[dev]"
 
-# 创建虚拟环境
-conda create -n langgraph-agents python=3.10
-conda activate langgraph-agents
-
-# 安装依赖
+# 方式 B：使用 pip
 pip install -r requirements.txt
+```
 
-# 配置环境变量
+### 2. 配置 DeepSeek API Key
+
+```bash
 cp .env.example .env
-# 编辑 .env 文件，填入你的 API Key
+# 编辑 .env，填入你的 DEEPSEEK_API_KEY
 ```
 
-### 配置说明
-
-编辑 `.env` 文件：
+### 3. 运行示例
 
 ```bash
-# LLM 提供商: "zhipu" 或 "openai"
-LLM_PROVIDER=zhipu
+# 单条合成并导出 SFT + DPO
+python main.py -t "用 Python 实现一个支持 O(1) get/put 的 LRU 缓存" -o data/output/demo
 
-# API Keys
-ZHIPU_API_KEY=your_zhipu_api_key_here
-TAVILY_API_KEY=your_tavily_api_key_here
+# 使用 deepseek-reasoner 生成带 <think> 推理链的蒸馏样本
+python main.py -t "证明多头注意力中点积除以 sqrt(d_k) 的方差稳定性" --model deepseek-reasoner
 
-# 模型配置
-DEFAULT_MODEL=glm-4-flash    # 生成使用
-CRITIC_MODEL=glm-4           # 评审使用（更强的模型）
+# 异构交叉评审（deepseek-chat 生成 + deepseek-reasoner 严格 Checklist 审查，缓解自评偏置）
+python main.py -t "用 Python 实现支持 O(1) get/put 的 LRU 缓存" --model deepseek-chat --critic-model deepseek-reasoner
 
-# 质量阈值
-QUALITY_THRESHOLD=8.5
-MAX_ITERATIONS=8
-```
+# 批量异步合成（默认开启断点续传、MinHash 去重、SFT+DPO 同步导出）
+python main.py -i data/input/sample_tasks.txt -o data/output/batch_v1 \
+  --formats messages,sharegpt,alpaca --concurrency 4 --best-of-n 2
 
----
+# 结合本地文档目录做零成本领域知识注入（无需联网搜索 API）
+python main.py -i data/input/sample_tasks.txt -o data/output/grounded --knowledge-dir ./docs
 
-## 📚 使用指南
-
-### 1. 交互式模式（推荐入门）
-
-```bash
+# 交互式终端
 python main.py
 ```
 
-输入任务主题，系统将：
-1. 自动分类任务类型
-2. 生成多版本候选
-3. 选择最佳版本
-4. 质量评分与反馈
-5. 迭代优化直到达标
+---
 
-```
-📝 请输入任务主题/描述: 解释什么是Transformer架构
+## 导出文件说明
 
-⏳ 正在处理: 解释什么是Transformer架构...
-============================================================
-📊 生成结果
-============================================================
+批量运行完成后，输出目录会生成以下文件：
 
-📝 指令: 解释Transformer架构及其核心机制...
+| 文件 | 说明 |
+|---|---|
+| `sft_messages.jsonl` | OpenAI / LLaMA-Factory 标准对话格式（`{"messages": [...]}`） |
+| `sft_sharegpt.jsonl` | ShareGPT 格式（`{"conversations": [...]}`） |
+| `sft_alpaca.jsonl` | Alpaca 格式（`{"instruction", "input", "output"}`） |
+| `dpo_pairs.jsonl` | 自动采集的 DPO / ORPO 偏好对（`{"prompt", "chosen", "rejected", "metadata"}`） |
+| `checkpoint.jsonl` | 逐条落盘的断点续传记录（中断重跑自动跳过已完成任务） |
+| `audit_records.jsonl` | 包含每轮评分轨迹、沙箱日志、Token 消耗的完整审计记录 |
+| `summary.json` | 批量入库率、去重统计、缓存命中率与预估费用汇总 |
 
-📤 输出:
-Transformer是一种基于自注意力机制的深度学习架构...
+---
 
-状态: ✅ 成功
-⭐ 质量评分: 9.2/10
-🔄 迭代次数: 2
+## 离线单元测试（零 API 消耗）
 
-💾 是否保存结果? (y/n):
-```
-
-### 2. 代码生成模式
-
-在交互模式下输入 `code:` 前缀：
-
-```
-📝 请输入任务主题/描述: code:梯度下降算法
-
-💻 代码模式：将生成包含Python代码示例的数据
-```
-
-### 3. 单次任务模式
+所有核心模块均配备基于 `FakeDeepSeekClient` 的确定性离线测试，无需 API Key 即可完整验证状态机、冻结评分标准、沙箱安全、去重与断点续传逻辑：
 
 ```bash
-python main.py -t "解释什么是深度学习"
-```
-
-### 4. 批量处理模式
-
-```bash
-# 准备输入文件
-echo "神经网络基础" > topics.txt
-echo "卷积神经网络" >> topics.txt
-echo "循环神经网络" >> topics.txt
-
-# 批量生成
-python main.py -i topics.txt -o results.jsonl -w 4
-```
-
-参数说明：
-- `-i`: 输入文件路径（每行一个主题）
-- `-o`: 输出文件路径（JSONL 格式）
-- `-w`: 并发数（默认 2）
-
-说明：
-- 交互式模式和单任务模式都通过 `main.py` 直接调用 `workflow_v2.py`
-- 批处理模式通过 `BatchProcessor` 默认调用 `generate_with_best_of_n()`，同样走 `workflow_v2.py`
-- `workflow.py` (V1) 仅保留用于基线对比和消融实验，不作为 CLI 默认入口
-
-### 5. 数据分析模式
-
-```bash
-python main.py --analyze data/output/results.jsonl
-```
-
-输出示例：
-```
-📊 数据集统计:
-  总数据量: 20
-  有效数据: 20
-  平均分数: 8.83
-  最高分数: 9.50
-  最低分数: 8.50
-  高质量数据 (>=8.5): 15
-  平均输出长度: 750 字符
+pytest -v
 ```
 
 ---
 
-## 📁 项目结构
+## 安全边界与设计假设
 
-```
+- **沙箱边界**：`CodeSandbox` 采用 AST 静态策略拦截 + 独立临时目录 + 清除宿主机环境变量 + POSIX `RLIMIT`（CPU / 内存 / 禁止写文件 / 句柄上限），适用于单机验证 LLM 生成的算法代码；若部署至多租户不可信代码生产环境，建议外层叠加容器或微虚拟机隔离（如 Docker / gVisor）。
+- **费用统计**：CLI 与 `summary.json` 中的人民币费用基于 `config/settings.py` 内可配置单价按 Token 与前缀缓存命中率估算，仅作预算参考，不替代服务商账单。
+- **验证精度取舍**：当 `0/K` 全败用例触发 `TestAuditor` 仍存在模型误判风险时，DPO 采集门禁优先保证 **Precision（低脏数据率）**，仅在同套黑盒测试下存在明确逻辑失败且胜者通过验证时才产出 `execution_verified` 偏好对。
+
+---
+
+## 项目结构
+
+```text
 MLangChain/
-├── config/                      # 配置管理
-│   ├── __init__.py
-│   └── settings.py              # 模型配置、阈值设置
-│
-├── src/                         # 核心源代码
-│   ├── agents/                  # 智能体模块
-│   │   ├── generator.py         # 生成器
-│   │   ├── multi_version_generator.py  # 多版本生成器
-│   │   ├── critic.py            # 原版 Critic
-│   │   ├── critic_v2.py         # V2 Critic (集成全部优化)
-│   │   ├── refiner.py           # 优化器
-│   │   └── code_generator.py    # 代码生成器
-│   │
-│   ├── core/                    # 核心功能模块
-│   │   ├── task_classifier.py   # 任务分类器
-│   │   ├── grading_criteria.py  # 动态评分标准
-│   │   ├── code_validator.py    # 代码验证器
-│   │   ├── fact_checker.py      # 事实检查器
-│   │   ├── best_of_n.py         # Best-of-N 选择
-│   │   └── complexity_evaluator.py  # 复杂度评估
-│   │
-│   ├── graph/                   # 工作流定义
-│   │   ├── workflow.py          # V1 工作流（基线/对比保留）
-│   │   └── workflow_v2.py       # V2 工作流（CLI 默认路径）
-│   │
-│   ├── tools/                   # 工具模块
-│   │   └── search_tool.py       # Tavily 搜索
-│   │
-│   ├── utils/                   # 工具函数
-│   │   ├── data_utils.py        # 数据处理
-│   │   └── batch_processor.py   # 批量处理（默认调用 V2）
-│   │
-│   ├── llm_factory.py           # LLM 工厂
-│   └── state.py                 # 状态定义
-│
-├── data/                        # 数据目录
-│   ├── input/                   # 输入主题
-│   └── output/                  # 输出结果
-│
-├── main.py                      # CLI 入口
-├── requirements.txt             # 依赖列表
-├── .env.example                 # 环境变量示例
-└── test_*.py                    # 测试脚本
+├── config/settings.py           # Pydantic v2 配置管理（DeepSeek 优先）
+├── main.py                      # 统一 CLI（单条 / 批量 / 交互式）
+├── pyproject.toml               # 项目元数据与 pytest 配置
+├── docs/assets/                 # 系统架构、代码验证防线与 LSH/批处理图表
+├── data/input/                  # 种子任务示例
+├── src/
+│   ├── schemas.py               # SFTExample / DPOPair / CritiqueResult / UsageStats
+│   ├── llm/deepseek_client.py   # DeepSeek 异步客户端（重试、JSON 修复、缓存计费、reasoner 支持）
+│   ├── core/
+│   │   ├── json_parser.py       # 无 eval() 的确定性安全 JSON 解析器
+│   │   ├── task_classifier.py   # 规则优先 + LLM 兜底的任务分类器
+│   │   ├── grading_criteria.py  # 分类型反注水评分标准（Anti-Slop Rubrics）
+│   │   ├── complexity_evolver.py# Evol-Instruct 预进化模块
+│   │   ├── code_sandbox.py      # AST 安全策略 + 隔离资源受限多用例子进程沙箱
+│   │   ├── test_generator.py    # 对抗边界 + 暴力对拍 (Differential Oracle) 测试生成器
+│   │   ├── local_context.py     # 零依赖纯 Python BM25 本地文档检索
+│   │   ├── deduplicator.py      # MinHash + LSH 近似去重
+│   │   └── exporters.py         # messages / sharegpt / alpaca / DPO 多格式导出
+│   ├── agents/
+│   │   ├── generator.py         # 任务感知异步 Best-of-N 生成器
+│   │   ├── pairwise_judge.py    # 正反序位置偏置校验成对裁判
+│   │   ├── critic.py            # 沙箱验证 + 语义多维评审
+│   │   └── refiner.py           # 基于结构化修改指南的微创优化器
+│   ├── graph/workflow.py        # LangGraph 闭环状态机
+│   └── pipeline/batch_runner.py # 异步并发 + 断点续传 + 去重批处理引擎
+└── tests/                       # 全链路离线 pytest 测试套件
 ```
-
----
-
-## 📈 性能指标
-
-### 评分质量提升
-
-| 指标 | V1 | V2 | 提升 |
-|------|-----|-----|------|
-| **平均分数** | 8.83 | 9.10 | +0.27 |
-| **评分稳定性** | ±1.0 | ±0.2 | 5x |
-| **高分占比** | 50% | 75% | +25% |
-
-### 事实准确性
-
-| 指标 | 数值 |
-|------|------|
-| **幻觉检测率** | 80%+ |
-| **事实准确率** | 95% |
-
-### 数据多样性
-
-| 复杂度 | 占比 |
-|--------|------|
-| 简单 | < 10% |
-| 适中 | ~40% |
-| 复杂 | ~50% |
-
----
-
-## 📚 学术参考
-
-本项目借鉴了以下学术研究：
-
-| 技术 | 论文 | 作者 |
-|------|------|------|
-| **RLHF** | "Training language models to follow instructions with human feedback" | Ouyang et al., 2022 |
-| **RARR** | "Researching and Revising What Language Models Say" | Gao et al., 2023 |
-| **Self-Instruct** | "Aligning Language Model with Self Generated Instructions" | Wang et al., 2023 |
-| **Best-of-N** | "Learning to summarize from human feedback" | Stiennon et al., 2020 |
-
----
-
-## 🔮 未来规划
-
-### 短期优化
-- [ ] 性能优化：并行生成、缓存优化
-- [ ] 更多 LLM 提供商支持（Claude、文心一言等）
-- [ ] 更丰富的任务类型支持
-
-### 长期规划
-- [ ] 人机协同审核界面
-- [ ] 可视化工作流编辑器
-- [ ] 分布式批量处理
-- [ ] 模型微调集成
-
----
-
-## 🤝 贡献指南
-
-欢迎提交 Issue 和 PR！
-
-1. Fork 本仓库
-2. 创建你的特性分支 (`git checkout -b feature/AmazingFeature`)
-3. 提交你的修改 (`git commit -m 'Add some AmazingFeature'`)
-4. 推送到分支 (`git push origin feature/AmazingFeature`)
-5. 打开一个 Pull Request
-
----
-
-## 📄 许可证
-
-本项目采用 [MIT](LICENSE) 许可证。
-
----
-
-**⭐ 如果这个项目对你有帮助，请给它一个 Star！**
-
-*最后更新：2026-03-06 | 版本：v2.4*

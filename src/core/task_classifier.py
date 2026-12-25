@@ -1,204 +1,138 @@
-"""
-Task Classifier
-任务类型分类器 - 实现动态类型感知 (Task-Aware Grading)
+"""Fast, deterministic-first task classifier with optional LLM tie-breaker."""
 
-基于指令内容自动分类任务类型，为不同任务应用不同的评分标准。
-"""
+from __future__ import annotations
 
-from enum import Enum
+import re
 from typing import Optional
 from pydantic import BaseModel, Field
 
-from src.llm_factory import create_llm
-
-
-class TaskType(str, Enum):
-    """任务类型枚举"""
-    CODE = "code"                    # 编程/代码生成
-    REASONING = "reasoning"          # 逻辑推理/数学证明
-    EXPLANATION = "explanation"      # 概念解释/知识问答
-    CREATIVE = "creative"            # 创意写作/开放式问答
-    CHITCHAT = "chitchat"            # 闲聊/对话
-    UNKNOWN = "unknown"              # 未知类型
+from src.llm.deepseek_client import LLMClientProtocol
+from src.schemas import TaskType
 
 
 class TaskClassification(BaseModel):
-    """任务分类结果"""
-    task_type: TaskType = Field(description="任务类型")
-    confidence: float = Field(description="分类置信度", ge=0.0, le=1.0)
-    reasoning: str = Field(description="分类理由")
+    task_type: TaskType
+    confidence: float = Field(ge=0.0, le=1.0)
+    reasoning: str = ""
 
 
 class TaskClassifier:
-    """
-    任务分类器
-    
-    使用 LLM 或规则匹配对指令进行分类，支持：
-    1. LLM 智能分类
-    2. 关键词规则匹配
-    3. 混合模式（规则 + LLM 确认）
-    """
-    
-    # 关键词规则映射
-    KEYWORD_RULES = {
+    """Classify seed instructions into task types without wasting LLM calls on obvious cases."""
+
+    # High-precision intent patterns (ordered by specificity)
+    _PATTERNS: dict[TaskType, list[re.Pattern[str]]] = {
         TaskType.CODE: [
-            "代码", "编程", "python", "java", "c++", "javascript", "函数",
-            "写一个", "实现", "算法", "class", "def", "代码示例",
-            "write a", "implement", "algorithm", "function", "code"
+            re.compile(
+                r"(写一个|编写|实现一个|用\s*python|python\s*实现|代码实现|写一段.*代码|"
+                r"修复.*bug|重构.*代码|write\s+a\s+.*(function|class|script|program|code)|"
+                r"implement\s+.*in\s+python|debug\s+the\s+following\s+code)",
+                re.IGNORECASE,
+            ),
+            re.compile(r"```(python|py|cpp|java|js|rust|go)", re.IGNORECASE),
         ],
         TaskType.REASONING: [
-            "证明", "推导", "推理", "计算", "求解", "为什么", "分析",
-            "逻辑", "步骤", "过程", "推导过程", "数学证明",
-            "prove", "derive", "calculate", "solve", "why", "analyze"
-        ],
-        TaskType.EXPLANATION: [
-            "解释", "什么是", "介绍", "概念", "原理", "机制",
-            "说明", "阐述", "定义", "简述", "概述",
-            "explain", "what is", "introduce", "concept", "principle"
+            re.compile(
+                r"(证明|推导|求解|计算|一步步|逻辑推理|数学|概率|期望|方程|最优解|"
+                r"时间复杂度.*分析|prove\b|derive\b|solve\b|calculate\b|step\s+by\s+step)",
+                re.IGNORECASE,
+            ),
         ],
         TaskType.CREATIVE: [
-            "创作", "写作", "故事", "诗歌", "文章", "创意",
-            "编写", "撰写", "构思", "设计",
-            "create", "write", "story", "poem", "essay", "creative"
+            re.compile(
+                r"(写一篇|创作|故事|诗歌|散文|演讲稿|文案|广告语|改写风格|扮演|"
+                r"write\s+a\s+(story|poem|essay|speech)|creative\s+writing)",
+                re.IGNORECASE,
+            ),
         ],
-        TaskType.CHITCHAT: [
-            "你好", "谢谢", "再见", "聊天", "对话", "问答",
-            "help", "hi", "hello", "thanks", "chat"
-        ]
+        TaskType.EXPLANATION: [
+            re.compile(
+                r"(什么是|解释|原理|机制|区别|对比|优缺点|概念|为什么|如何工作|"
+                r"详细介绍|总结.*核心|what\s+is\b|explain\b|compare\b|difference\s+between)",
+                re.IGNORECASE,
+            ),
+        ],
     }
-    
-    def __init__(self, use_llm: bool = True, confidence_threshold: float = 0.7):
-        """
-        初始化分类器
-        
-        Args:
-            use_llm: 是否使用 LLM 进行分类（否则仅用规则）
-            confidence_threshold: LLM 分类置信度阈值，低于此值使用规则
-        """
-        self.use_llm = use_llm
-        self.confidence_threshold = confidence_threshold
-        if use_llm:
-            self.llm = create_llm(temperature=0.1)
-    
-    def classify(self, instruction: str) -> TaskClassification:
-        """
-        分类任务类型
-        
-        Args:
-            instruction: 指令文本
-            
-        Returns:
-            TaskClassification: 分类结果
-        """
-        # 1. 首先使用规则分类
-        rule_result = self._classify_by_rules(instruction)
-        
-        # 2. 如果规则分类明确且不使用 LLM，直接返回
-        if rule_result and not self.use_llm:
+
+    def __init__(self, llm: Optional[LLMClientProtocol] = None, model: Optional[str] = None):
+        self.llm = llm
+        self.model = model
+
+    def classify_deterministic(self, instruction: str) -> Optional[TaskClassification]:
+        """Classify using high-precision intent patterns (0 LLM calls)."""
+        scores: dict[TaskType, int] = {}
+        for task_type, patterns in self._PATTERNS.items():
+            hits = sum(1 for p in patterns if p.search(instruction))
+            if hits > 0:
+                scores[task_type] = hits
+
+        if not scores:
+            return None
+
+        # Prefer CODE if explicitly asked to write/implement code; prefer REASONING if proof/derivation requested
+        if TaskType.CODE in scores:
             return TaskClassification(
-                task_type=rule_result,
-                confidence=0.8,
-                reasoning="基于关键词规则匹配"
+                task_type=TaskType.CODE,
+                confidence=0.9,
+                reasoning="匹配到明确的代码编写/实现意图",
             )
-        
-        # 3. 使用 LLM 分类
-        if self.use_llm:
-            llm_result = self._classify_by_llm(instruction)
-            
-            # 4. 如果 LLM 置信度高，使用 LLM 结果
-            if llm_result.confidence >= self.confidence_threshold:
-                return llm_result
-            
-            # 5. 如果 LLM 置信度低但有规则结果，使用规则
-            if rule_result:
-                return TaskClassification(
-                    task_type=rule_result,
-                    confidence=0.7,
-                    reasoning=f"LLM置信度低({llm_result.confidence:.2f})，fallback到规则匹配"
-                )
-            
-            # 6. 否则使用 LLM 结果（即使置信度低）
-            return llm_result
-        
-        # 7. 无法分类
-        return TaskClassification(
-            task_type=TaskType.UNKNOWN,
-            confidence=0.5,
-            reasoning="无法匹配任何规则"
-        )
-    
-    def _classify_by_rules(self, instruction: str) -> Optional[TaskType]:
-        """基于关键词规则分类"""
-        instruction_lower = instruction.lower()
-        
-        # 统计每个类型的匹配关键词数
-        match_counts = {}
-        for task_type, keywords in self.KEYWORD_RULES.items():
-            count = sum(1 for kw in keywords if kw.lower() in instruction_lower)
-            if count > 0:
-                match_counts[task_type] = count
-        
-        # 返回匹配最多的类型
-        if match_counts:
-            return max(match_counts.items(), key=lambda x: x[1])[0]
-        
+        if TaskType.REASONING in scores and re.search(r"(证明|推导|求解|prove\b|derive\b)", instruction, re.IGNORECASE):
+            return TaskClassification(
+                task_type=TaskType.REASONING,
+                confidence=0.88,
+                reasoning="匹配到明确的数学证明/推导意图",
+            )
+
+        best_type, best_hits = max(scores.items(), key=lambda kv: kv[1])
+        ties = [t for t, h in scores.items() if h == best_hits]
+        if len(ties) == 1:
+            return TaskClassification(
+                task_type=best_type,
+                confidence=0.85,
+                reasoning=f"规则匹配到 {best_type.value} 意图",
+            )
         return None
-    
-    def _classify_by_llm(self, instruction: str) -> TaskClassification:
-        """使用 LLM 进行分类"""
-        prompt = f"""请分析以下指令的任务类型：
 
-指令: "{instruction}"
+    async def classify(self, instruction: str) -> TaskClassification:
+        """Classify task type: deterministic first, LLM fallback only when ambiguous."""
+        det = self.classify_deterministic(instruction)
+        if det is not None:
+            return det
 
-可选类型：
-- CODE: 编程/代码生成（要求写代码、实现算法、函数等）
-- REASONING: 逻辑推理/数学证明（需要推导、计算、证明等）
-- EXPLANATION: 概念解释/知识问答（解释概念、介绍原理等）
-- CREATIVE: 创意写作/开放式问答（写作、创作、构思等）
-- CHITCHAT: 闲聊/对话（问候、简单问答等）
+        if self.llm is None:
+            return TaskClassification(
+                task_type=TaskType.QA,
+                confidence=0.6,
+                reasoning="无明确专项特征，归类为通用问答 (qa)",
+            )
 
-请以 JSON 格式输出：
-{{
-  "task_type": "类型代码",
-  "confidence": 0.0-1.0,
-  "reasoning": "分类理由（简短说明）"
-}}
-
-只输出 JSON，不要其他内容。"""
-        
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是一个指令分类器。请将用户指令归类为以下五类之一："
+                    "code, reasoning, explanation, creative, qa。\n"
+                    '仅输出 JSON：{"task_type": "...", "confidence": 0.0-1.0, "reasoning": "..."}'
+                ),
+            },
+            {"role": "user", "content": f"指令：{instruction}"},
+        ]
         try:
-            response = self.llm.invoke(prompt)
-            import json
-            import re
-            
-            content = response.content
-            # 提取 JSON
-            if "```json" in content:
-                json_str = content.split("```json")[1].split("```")[0].strip()
-            elif "```" in content:
-                json_str = content.split("```")[1].split("```")[0].strip()
-            else:
-                json_str = content.strip()
-            
-            data = json.loads(json_str)
-            
-            return TaskClassification(
-                task_type=TaskType(data.get("task_type", "unknown")),
-                confidence=float(data.get("confidence", 0.5)),
-                reasoning=data.get("reasoning", "LLM分类")
+            data, _ = await self.llm.complete_json(
+                messages,
+                model=self.model,
+                temperature=0.0,
+                max_tokens=256,
             )
-            
-        except Exception as e:
-            # LLM 分类失败，返回未知
+            raw_type = str(data.get("task_type", "qa")).lower().strip()
+            task_type = TaskType(raw_type) if raw_type in {t.value for t in TaskType} else TaskType.QA
             return TaskClassification(
-                task_type=TaskType.UNKNOWN,
-                confidence=0.0,
-                reasoning=f"LLM分类失败: {str(e)}"
+                task_type=task_type,
+                confidence=max(0.0, min(1.0, float(data.get("confidence", 0.75)))),
+                reasoning=str(data.get("reasoning", "LLM 分类")),
             )
-
-
-# 便捷函数
-def classify_task(instruction: str) -> TaskType:
-    """快速分类任务"""
-    classifier = TaskClassifier()
-    return classifier.classify(instruction).task_type
+        except Exception:
+            return TaskClassification(
+                task_type=TaskType.QA,
+                confidence=0.5,
+                reasoning="分类回退到通用问答 (qa)",
+            )

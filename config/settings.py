@@ -1,52 +1,70 @@
-"""
-Configuration and Settings
-管理模型配置、阈值设置、API Key 加载
-"""
+"""Application configuration (Pydantic v2, DeepSeek-first)."""
 
-import os
-from functools import lru_cache
-from pydantic_settings import BaseSettings
+from typing import Optional
 from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """
-    应用配置类，自动从环境变量加载
-    """
-    # API Keys
-    openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
-    azure_openai_api_key: str = Field(default="", alias="AZURE_OPENAI_API_KEY")
-    azure_openai_endpoint: str = Field(default="", alias="AZURE_OPENAI_ENDPOINT")
-    zhipu_api_key: str = Field(default="", alias="ZHIPU_API_KEY")
-    tavily_api_key: str = Field(default="", alias="TAVILY_API_KEY")
-    
-    # Provider: "openai" | "zhipu"
-    llm_provider: str = Field(default="zhipu", alias="LLM_PROVIDER")
-    
-    # Model Configuration
-    default_model: str = Field(default="glm-4-flash", alias="DEFAULT_MODEL")
-    critic_model: str = Field(default="glm-4", alias="CRITIC_MODEL")
-    
-    # Quality Threshold (Critic 评分阈值) - 更严格
-    quality_threshold: float = 8.5
-    
-    # Iteration Control
-    max_iterations: int = 8  # 增加到8次，给更多优化机会
-    recursion_limit: int = 50
-    
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
-        extra = "ignore"
+    """Centralized runtime settings loaded from environment variables or `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # DeepSeek API (default) + OpenAI-compatible override
+    deepseek_api_key: Optional[str] = Field(default=None, alias="DEEPSEEK_API_KEY")
+    deepseek_base_url: str = Field(
+        default="https://api.deepseek.com",
+        alias="DEEPSEEK_BASE_URL",
+    )
+    # Optional fallback env vars for generic OpenAI-compatible servers (vLLM/Ollama/etc.)
+    openai_api_key: Optional[str] = Field(default=None, alias="OPENAI_API_KEY")
+    openai_base_url: Optional[str] = Field(default=None, alias="OPENAI_BASE_URL")
+
+    # Model roles
+    generator_model: str = Field(default="deepseek-chat", alias="GENERATOR_MODEL")
+    critic_model: str = Field(default="deepseek-chat", alias="CRITIC_MODEL")
+
+    # Synthesis loop control
+    quality_threshold: float = Field(default=8.5, ge=0.0, le=10.0)
+    max_iterations: int = Field(default=3, ge=1, le=10)
+    stall_patience: int = Field(default=2, ge=1, le=5)
+    best_of_n: int = Field(default=2, ge=1, le=5)
+    enable_evolution: bool = Field(default=True)
+    enable_swap_check: bool = Field(default=True)
+    include_reasoning_trace: bool = Field(default=True)
+
+    # Preference-pair (DPO/ORPO) harvesting
+    dpo_min_score_margin: float = Field(default=0.8, ge=0.0, le=10.0)
+
+    # Concurrency, retry & sandbox limits
+    max_concurrency: int = Field(default=4, ge=1, le=64)
+    request_timeout: float = Field(default=90.0, gt=0.0)
+    max_retries: int = Field(default=3, ge=1, le=10)
+    sandbox_timeout: float = Field(default=5.0, gt=0.0, le=30.0)
+    sandbox_memory_mb: int = Field(default=256, ge=64, le=2048)
+
+    # Approximate DeepSeek pricing (CNY per 1M tokens) for budget telemetry
+    price_chat_cache_hit_cny: float = 0.2
+    price_chat_cache_miss_cny: float = 2.0
+    price_chat_output_cny: float = 3.0
+    price_reasoner_cache_hit_cny: float = 0.2
+    price_reasoner_cache_miss_cny: float = 2.0
+    price_reasoner_output_cny: float = 3.0
+
+    @property
+    def api_key(self) -> Optional[str]:
+        return self.deepseek_api_key or self.openai_api_key
+
+    @property
+    def base_url(self) -> str:
+        if self.deepseek_api_key:
+            return self.deepseek_base_url
+        return self.openai_base_url or self.deepseek_base_url
 
 
-@lru_cache()
-def get_settings() -> Settings:
-    """
-    获取配置单例（缓存）
-    """
-    return Settings()
-
-
-# 全局配置实例
-settings = get_settings()
+settings = Settings()

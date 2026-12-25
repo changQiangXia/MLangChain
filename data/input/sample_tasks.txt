@@ -1,0 +1,7 @@
+# 多类型种子任务示例（支持 # 注释）
+用 Python 实现一个支持 O(1) get 和 put 的 LRU 缓存，不依赖 OrderedDict
+用 Python 实现归并排序并统计数组中的逆序对数量
+证明为什么在多头注意力中需要对点积除以 sqrt(d_k)
+对比 LoRA 与全参数微调在显存占用、表达能力与推理延迟上的权衡
+解释 DPO（Direct Preference Optimization）相比传统 PPO-RLHF 省去了什么组件，以及它的局限性
+什么是梯度消失与梯度爆炸
