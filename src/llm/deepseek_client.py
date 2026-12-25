@@ -253,7 +253,7 @@ class DeepSeekClient:
             repair_resp = await self.complete(
                 repair_messages,
                 model=model,
-                temperature=0.0,
+                temperature=0.2,
                 max_tokens=max_tokens,
                 json_mode=True,
             )
